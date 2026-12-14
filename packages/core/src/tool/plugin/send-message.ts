@@ -57,7 +57,7 @@ export const Plugin = {
           description: "Send a message to another agent (parent, subagent, or peer). Not a channel to the user.",
           input: Input,
           output: Output,
-          options: { namespace: "opencode", codemode: true },
+          options: { codemode: false },
           execute: (input, context) =>
             Effect.gen(function* () {
               const from = yield* sessions.get(context.sessionID)
