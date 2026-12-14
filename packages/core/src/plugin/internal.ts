@@ -93,6 +93,7 @@ import { ReadTool } from "../tool/plugin/read.js"
 import { ArtifactTools } from "../tool/plugin/artifact.js"
 import { AutomationTools } from "../tool/plugin/automation.js"
 import { CrossSessionTools } from "../tool/plugin/cross-session.js"
+import { SendMessageTool } from "../tool/plugin/send-message.js"
 import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
 import { CancelTool } from "../tool/plugin/cancel.js"
 import { WaitTool } from "../tool/plugin/wait.js"
@@ -256,6 +257,7 @@ const pre = [
   CdTool.Plugin,
   MachineTools.Plugin,
   CrossSessionTools.Plugin,
+  SendMessageTool.Plugin,
   SessionInterruptTool.Plugin,
   SessionSearchTools.Plugin,
   ShellTool.Plugin,
