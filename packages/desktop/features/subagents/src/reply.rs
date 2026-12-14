@@ -83,6 +83,81 @@ pub fn status_line<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> O
     build_status_line(host, p, id, back)
 }
 
+/// Compact list of work currently running inside subagent `id` (nested subagents, scripts, and
+/// shells) with elapsed time, shown above [`status_line`] when viewing a subagent's chat.
+pub fn running_list<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<El> {
+    if host.session_info(id).is_none_or(|i| i.parent.is_none()) {
+        return None;
+    }
+    let items = crate::running_subagents(host, id);
+    let scripts = crate::jobs::scripts(host, id);
+    let shells: Vec<crate::Shell> = crate::shells::running_for(host, id).into_iter().cloned().collect();
+    if items.is_empty() && scripts.is_empty() && shells.is_empty() {
+        return None;
+    }
+    let now = run_clock(host);
+    let mut rows = col().key("subagent-running-rows").w_full().gap(2.0);
+    for it in &items {
+        let name = session_view::activity::events::agent_name(Some(&it.agent)).unwrap_or_default();
+        let model = host.subagent_model(&it.session);
+        let lead = crate::marks::subagent_lead(p, model.as_ref().and_then(|m| m.provider_icon), crate::marks::subagent_dot(host, p, &it.session).or(Some(p.info)));
+        let meta = crate::subagent_meta(host, &it.session);
+        let ms = (it.started > 0).then(|| (now - it.started).max(0));
+        let mut r = row().key(format!("sub-run-{}", it.session)).w_full().h(24.0).px(6.0).gap(6.0).center_y().child(lead);
+        if !name.is_empty() {
+            r = r.child(session_view::popover::badge(p, &name).key("agent"));
+        }
+        r = r
+            .child(text(it.label.clone()).key("label").font(BAR).color(p.muted).truncate_fade().grow(1.0).shrink().min_w(0.0))
+            .children(meta.map(|m| text(m).key("meta").font(crate::ELAPSED).color(p.faint)))
+            .children(ms.map(|ms| run_time(format!("sub-run-time-{}", it.session), ms, crate::ELAPSED, p.faint)));
+        rows = rows.child(r);
+    }
+    for sc in &scripts {
+        let lead = crate::marks::lead(p, crate::activity::Kind::Script, Some(p.info));
+        let ms = (sc.started > 0).then(|| (now - sc.started).max(0));
+        rows = rows.child(
+            row()
+                .key(format!("sub-script-{}", sc.id))
+                .w_full()
+                .h(24.0)
+                .px(6.0)
+                .gap(6.0)
+                .center_y()
+                .child(lead)
+                .child(text(sc.label.clone()).key("label").font(BAR).color(p.muted).truncate_fade().grow(1.0).shrink().min_w(0.0))
+                .children(ms.map(|ms| run_time(format!("sub-script-time-{}", sc.id), ms, crate::ELAPSED, p.faint))),
+        );
+    }
+    for sh in &shells {
+        let lead = crate::marks::lead(p, crate::activity::Kind::Shell, Some(p.info));
+        let ms = (sh.started > 0).then(|| (now - sh.started).max(0));
+        rows = rows.child(
+            row()
+                .key(format!("sub-shell-{}", sh.id))
+                .w_full()
+                .h(24.0)
+                .px(6.0)
+                .gap(6.0)
+                .center_y()
+                .child(lead)
+                .child(text(sh.command.clone()).key("label").font(BAR).color(p.muted).truncate_fade().grow(1.0).shrink().min_w(0.0))
+                .children(ms.map(|ms| run_time(format!("sub-shell-time-{}", sh.id), ms, crate::ELAPSED, p.faint))),
+        );
+    }
+    Some(
+        col()
+            .key("subagent-running-list")
+            .w_full()
+            .max_w(session_view::style::dock_w())
+            .py(4.0)
+            .radius(8.0)
+            .fill(p.layer1)
+            .border(1.0, p.border_muted)
+            .child(rows),
+    )
+}
+
 fn back_to_parent(host: &mut dyn SubagentsHost, tx: &mut Tx) {
     tx.instant();
     let _ = open_parent(host, tx);

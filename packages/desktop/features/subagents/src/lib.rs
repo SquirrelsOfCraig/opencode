@@ -660,7 +660,7 @@ fn subagent_name(it: &Running) -> String {
     session_view::activity::events::agent_name(Some(&it.agent)).unwrap_or_default()
 }
 
-fn subagent_meta(host: &dyn SubagentsHost, id: &str) -> Option<String> {
+pub(crate) fn subagent_meta(host: &dyn SubagentsHost, id: &str) -> Option<String> {
     let state = host.subagent_state(id);
     let ctx = host.transcript(id).and_then(|t| {
         t.messages.iter().rev().find_map(|m| match m {

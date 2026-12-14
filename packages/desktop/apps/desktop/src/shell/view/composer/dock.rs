@@ -425,13 +425,20 @@ pub(in crate::shell::view) fn composer_dock_hash(
     // `composer_body_hash` already reads and hashes `selected.model`, `presets`, and
     // `model_badge_stamp_for`, so skip the duplicate `selected_model_badge` lookup when present.
     let selected_badge = (!is_child && body_hash.is_none()).then(|| selected_model_badge(s));
+    let child_running = is_child.then(|| {
+        (
+            s.kernel.slots.version(&crate::subagents::SHELLS),
+            rune::Tracked::version(&s.running),
+            session_id.map(|id| s.own_transcript_version(id)),
+        )
+    });
     let inputs = (
         (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
         opencode_i18n::locale().id(),
         session_view::style::dock_w().to_bits(),
         composer_surfaces_ver,
         (is_child, missing, free_limited, session_chrome, queue_key, body_hash),
-        (crate::go_limit::dock_stamp(s), pending_stamp, selected_badge),
+        (crate::go_limit::dock_stamp(s), pending_stamp, selected_badge, child_running),
     );
     let mut h = DefaultHasher::new();
     inputs.hash(&mut h);
@@ -472,6 +479,7 @@ pub(in crate::shell::view) fn composer_dock_with(
             && let Route::Session { id, .. } = rune::Tracked::untracked(&s.route)
         {
             let dock = session_view::composer::request_dock(s, p).map(|el| el.mb(8.0));
+            let running = crate::subagents::reply::running_list(s, p, id).map(|el| el.mb(8.0));
             let status = crate::subagents::reply::status_line(s, p, id);
             col()
                 .key("composer-dock")
@@ -481,6 +489,7 @@ pub(in crate::shell::view) fn composer_dock_with(
                 .px(super::super::DOCK_SIDE)
                 .pb(super::super::DOCK_SIDE)
                 .children(dock)
+                .children(running)
                 .children(status)
         } else {
             // A session whose folder is gone shows its card in the composer's place, and nothing
