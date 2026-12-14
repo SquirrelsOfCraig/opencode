@@ -158,6 +158,10 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn subagent_failed(&self, _id: &str) -> bool {
         false
     }
+    /// Current activity label for a running subagent session (e.g. `"Thinking"`, `"Working"`).
+    fn subagent_state(&self, _id: &str) -> Option<&'static str> {
+        None
+    }
     /// Untracked read of the host's live subagent step-failure tracker, used to skip no-op
     /// mutations without dirtying [`rune::Tracked`] state.
     fn subagent_failures_untracked(&self) -> Option<&SubagentFailures> {
@@ -575,12 +579,13 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
         let (visible, hover, stop_key) = (child.clone(), child.clone(), child.clone());
         let name = subagent_name(it);
         let model = host.subagent_model(&it.session);
+        let meta = subagent_meta(host, &it.session);
         let ms = (it.started > 0).then(|| clock - it.started);
         let end_el = shells_view::end(host, p, &it.session, activity::Kind::Subagent, ms, layout.time_w);
         let provider_icon = model.as_ref().and_then(|m| m.provider_icon);
         let lead = marks::subagent_lead(p, provider_icon, marks::subagent_dot(host, p, &it.session));
         list = list.child(
-            build_subagent_row_shell(p, it, name, model.as_ref(), lead, end_el)
+            build_subagent_row_shell(p, it, name, model.as_ref(), meta, lead, end_el)
                 .on_visible(move |s: &mut H, on, tx: &mut Tx| prefetch_on_visible(s, &visible, on, tx))
                 .on_hover_change(move |s: &mut H, inside, tx: &mut Tx| prefetch_on_hover(s, &hover, inside, tx))
                 .on_press(move |s: &mut H, tx: &mut Tx| open_child_instant(s, &parent, &child, &title, &agent, tx))
@@ -629,7 +634,8 @@ fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayou
     let task_w = |it: &Running| {
         let name = subagent_name(it);
         let badge = if name.is_empty() { 0.0 } else { shells_view::badge_w(&name) + 6.0 };
-        badge + width(&it.label, UI)
+        let meta = subagent_meta(host, &it.session).map_or(0.0, |m| width(&m, ELAPSED) + 6.0);
+        badge + width(&it.label, UI) + meta
     };
     let label_w = items.iter().map(task_w).fold(0.0, f32::max);
     let commands = scripts.iter().map(|sc| sc.label.as_str()).chain(shell_items.iter().map(|sh| sh.command.as_str()));
@@ -654,7 +660,24 @@ fn subagent_name(it: &Running) -> String {
     session_view::activity::events::agent_name(Some(&it.agent)).unwrap_or_default()
 }
 
-fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&SubagentModel>, leading: El, end_el: El) -> El {
+fn subagent_meta(host: &dyn SubagentsHost, id: &str) -> Option<String> {
+    let state = host.subagent_state(id);
+    let ctx = host.transcript(id).and_then(|t| {
+        t.messages.iter().rev().find_map(|m| match m {
+            opencode_kit::model::Message::Assistant(a) => a.tokens().map(|tok| tok.context()).filter(|&c| c > 0),
+            _ => None,
+        })
+    });
+    let ctx_label = ctx.map(|c| format!("{} ctx", session_view::compaction::compact(c)));
+    match (state, ctx_label) {
+        (Some(st), Some(c)) => Some(format!("{st} \u{00b7} {c}")),
+        (Some(st), None) => Some(st.to_owned()),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&SubagentModel>, meta: Option<String>, leading: El, end_el: El) -> El {
     // Leading 16x16 glyph is the model's provider logo when known (falling back to the subagent
     // kind glyph), matching Desktop (`activity-chips.tsx:373-387`, `opencode#68460`), with an
     // optional corner status dot for waiting or failed steps.
@@ -677,6 +700,7 @@ fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&
         // comes before its task.
         .children((!name.is_empty()).then(|| session_view::popover::badge(p, &name).key("agent")))
         .child(text(it.label.clone()).key("label").dir(rune::Direction::Auto).font(UI).color(p.muted).truncate_fade_width(shells_view::TITLE_FADE_EM).grow(1.0).shrink().min_w(0.0))
+        .children(meta.map(|m| text(m).key("meta").font(ELAPSED).color(p.faint)))
         .child(end_el);
     if let Some(m) = model {
         let mut tip = match &m.variant {

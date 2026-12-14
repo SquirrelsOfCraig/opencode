@@ -271,6 +271,10 @@ impl SubagentsHost for App {
         self.kernel.slots.get(&SUBAGENT_FAILURES).contains(self.server_scope(), id)
     }
 
+    fn subagent_state(&self, id: &str) -> Option<&'static str> {
+        session_view::run_state::derive_raw(self, id).activity().map(|a| a.words())
+    }
+
     fn subagent_failures_untracked(&self) -> Option<&SubagentFailures> {
         Some(self.kernel.slots.untracked(&SUBAGENT_FAILURES))
     }
