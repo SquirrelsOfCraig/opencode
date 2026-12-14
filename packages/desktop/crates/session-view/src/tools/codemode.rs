@@ -162,6 +162,7 @@ pub fn script_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         subtitle: summary,
         tag,
         tag_tone,
+        tag_leading: true,
         ..Default::default()
     };
     still(trigger(s, p, cx, c, d, t, Press::None, view_code))

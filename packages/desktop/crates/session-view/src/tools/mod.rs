@@ -427,8 +427,8 @@ pub struct Trigger {
     /// A tag at the end of the line, and whether it reads as a failure: how a command ended when
     /// it did not succeed (`timeline-next/tools/shell.tsx`'s `shellOutcome`).
     pub tag: Option<(String, bool)>,
-    /// Optional explicit semantic tone for `tag` (`Info`, `Success`, `Warning`, `Danger`).
     pub tag_tone: Option<crate::activity::TagTone>,
+    pub tag_leading: bool,
 }
 
 /// What a trigger does when pressed.
@@ -457,10 +457,9 @@ fn trigger_line<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, 
     let gap = if t.compact { 6.0 } else { 8.0 };
     // A row reads like a group's label (`timeline-next.css`, rows in an opened group): the tool
     // muted, what it worked on bright, counts muted, all at one weight.
-    let mut words = row().key("words").gap(gap).center_y().shrink().min_w(0.0).child_exit(rune::Transition::none()).child(title(s, p, &t.title, UI, d));
-    if t.console_command {
-        words = words.child(el().key("command-slot").grow(1.0).min_w(0.0).h(TOOL_CODE.line_px()));
-    }
+    let mut tag_el = t.tag.map(|(l, d)| crate::activity::status_tag(p, &l, t.tag_tone.unwrap_or(if d { crate::activity::TagTone::Danger } else { crate::activity::TagTone::Neutral })));
+    let mut words = row().key("words").gap(gap).center_y().shrink().min_w(0.0).child_exit(rune::Transition::none()).children(t.tag_leading.then(|| tag_el.take()).flatten()).child(title(s, p, &t.title, UI, d));
+    if t.console_command { words = words.child(el().key("command-slot").grow(1.0).min_w(0.0).h(TOOL_CODE.line_px())); }
     // Match official `basic-tool.css:107-110, 152-155` (`white-space: nowrap; overflow: hidden`)
     // by collapsing line breaks before `truncate_fade`, so multi-line inputs (such as MCP/plugin
     // tool args) cannot expand vertically out of this fixed 28 pt row and paint over neighbours.
@@ -493,11 +492,8 @@ fn trigger_line<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, 
         words = words.child(dot).child(text(m).key("matches").font(UI).color(p.muted));
     }
     let badge = codemode::repeat_badge(p, c.summary().repeat_count());
-    let decorated = t.tag.is_some() || badge.is_some();
-    if let Some((label, danger)) = t.tag {
-        let tone = t.tag_tone.unwrap_or(if danger { crate::activity::TagTone::Danger } else { crate::activity::TagTone::Neutral });
-        words = words.child(crate::activity::status_tag(p, &label, tone));
-    }
+    let decorated = tag_el.is_some() || badge.is_some();
+    if let Some(el) = tag_el { words = words.child(el); }
     if let Some(badge) = badge { words = words.child(badge); }
     let mut button = row().key(id.clone()).h(28.0).gap(if t.compact { 6.0 } else { 0.0 }).center_y().shrink().min_w(0.0).frame_motion(INSTANT);
     // packages/session-ui/src/timeline-next/tools/shell.tsx moves the command into

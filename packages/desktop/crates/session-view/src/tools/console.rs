@@ -49,7 +49,7 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     });
     let t = Trigger {
         title: opencode_i18n::t!("ui.tool.shell").into(), compact: true, subtitle, code: !writing,
-        console_command: !command.is_empty() && inline, tag: outcome(c).map(|(l, d, _)| (l, d)), tag_tone: outcome(c).map(|(_, _, tone)| tone), ..Default::default()
+        console_command: !command.is_empty() && inline, tag: outcome(c).map(|(l, d, _)| (l, d)), tag_tone: outcome(c).map(|(_, _, tone)| tone), tag_leading: true, ..Default::default()
     };
     if out_len > log::INLINE {
         // Size and the recovery action are useful even while shut. Opening this card changes
