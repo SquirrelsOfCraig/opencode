@@ -153,16 +153,18 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
             crate::turns::elapsed(rounded_secs * 1000)
         }
     });
-    let tok_label = (!streaming)
-        .then_some(tokens)
-        .flatten()
-        .filter(|&n| n > 0)
-        .map(|n| format!("{} tok", crate::compaction::compact(n)));
-    let meta = match (duration.as_deref(), tok_label.as_deref()) {
-        (Some(d), Some(t)) => Some(format!("{d} \u{00b7} {t}")),
-        (Some(d), None) => Some(d.to_owned()),
-        (None, Some(t)) => Some(t.to_owned()),
-        (None, None) => None,
+    let tok_count = (!streaming).then_some(tokens).flatten().filter(|&n| n > 0);
+    let tok_label = tok_count.map(|n| format!("{} tok", crate::compaction::compact(n)));
+    let tps_label = settled_ms.filter(|&ms| ms > 0).zip(tok_count).map(|(ms, n)| {
+        let tps = (n as f64) / (ms as f64 / 1000.0);
+        if tps >= 100.0 { format!("{tps:.0} tok/s") } else { format!("{tps:.1} tok/s") }
+    });
+    let meta = match (duration.as_deref(), tok_label.as_deref(), tps_label.as_deref()) {
+        (Some(d), Some(t), Some(r)) => Some(format!("{d} \u{00b7} {t} \u{00b7} {r}")),
+        (Some(d), Some(t), None) => Some(format!("{d} \u{00b7} {t}")),
+        (Some(d), None, _) => Some(d.to_owned()),
+        (None, Some(t), _) => Some(t.to_owned()),
+        (None, None, _) => None,
     };
     let label = match (streaming, heading, meta.as_deref()) {
         (true, Some(head), _) => format!("{thinking_word} {head}"),
