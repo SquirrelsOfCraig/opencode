@@ -142,6 +142,9 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "4e6b55f89284395e407ff
 # fail on identical values; 0 and 2 pass; matches upstream anomalyco/rune). Full -O3 stays on
 # the small set of CPU-hot crates that draw glyphs, shade icons, or decode images/streams every
 # frame. Re-evaluate once rust-toolchain.toml moves past 1.99.1.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 debug = false
 opt-level = 2
