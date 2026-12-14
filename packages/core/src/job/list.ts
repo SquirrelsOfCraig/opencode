@@ -131,10 +131,11 @@ export function read<Entry extends Live>(
       seen.add(row.notification_id)
       const live = active.get(row.id)
       const sameGeneration = live?.info.notificationID === row.notification_id
-      const status = sameGeneration ? live.info.status : row.status
+      const orphanedCodemode = !sameGeneration && row.kind === "codemode" && row.status === "running"
+      const status = sameGeneration ? live.info.status : orphanedCodemode ? "cancelled" : row.status
       const completed = sameGeneration
         ? live.info.completed_at
-        : row.status !== "running"
+        : row.status !== "running" || orphanedCodemode
           ? row.time_updated
           : undefined
       items.push(
