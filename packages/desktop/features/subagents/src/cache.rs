@@ -273,7 +273,11 @@ pub fn running_subagents(host: &dyn SubagentsHost, id: &str) -> Vec<Running> {
         }
     }
     let mut below: Vec<&str> = running_set.iter().map(String::as_str).collect();
-    below.extend(jobs::running(host).flat_map(|j| ancestors(host, j.owner()).take(32)));
+    below.extend(
+        jobs::running(host)
+            .filter(|j| !matches!(&j.kind, opencode_kit::model::JobKind::Subagent { child_session_id, .. } if !running_set.contains(child_session_id)))
+            .flat_map(|j| ancestors(host, j.owner()).take(32)),
+    );
     below.sort_unstable();
     below.dedup();
     below.retain(|r| *r != id && descends(host, r, id));
