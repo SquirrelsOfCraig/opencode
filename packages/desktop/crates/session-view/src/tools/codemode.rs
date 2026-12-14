@@ -144,11 +144,12 @@ pub fn script_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let summary = script_summary_from(sum, c.status);
     let failed = script_runtime_error_payload(c.status, c.payload).is_some();
     let has_code = sum.input.has_code;
+    let backgrounded = sum.job_id_is_non_null() || (*c.status == ToolStatus::Completed && sum.meta_background == Some(true));
     let (tag, tag_tone) = if failed || *c.status == ToolStatus::Error && !c.is_stopped() {
         (Some((opencode_i18n::t!("ui.toolErrorCard.failed").to_owned(), true)), Some(crate::activity::TagTone::Danger))
     } else if c.is_stopped() {
         (Some((opencode_i18n::t!("ui.timeline.event.stopped").to_owned(), false)), Some(crate::activity::TagTone::Warning))
-    } else if matches!(*c.status, ToolStatus::Pending | ToolStatus::Running) {
+    } else if backgrounded || matches!(*c.status, ToolStatus::Pending | ToolStatus::Running) {
         (Some((opencode_i18n::t!("session.child.status.running").to_owned(), false)), Some(crate::activity::TagTone::Info))
     } else {
         (Some((opencode_i18n::t!("session.child.status.succeeded").to_owned(), false)), Some(crate::activity::TagTone::Success))
@@ -190,7 +191,11 @@ fn format_script_counts(sc: &opencode_kit::model::ExecuteScriptCounts) -> Option
 
 fn script_summary_from(sum: &opencode_kit::model::ToolSummary, status: &ToolStatus) -> Option<String> {
     if sum.job_id_is_non_null() || (*status == ToolStatus::Completed && sum.meta_background == Some(true)) {
-        return Some(opencode_i18n::t!("ui.timeline.script.backgrounded").to_owned());
+        let bg = opencode_i18n::t!("ui.timeline.script.backgrounded");
+        return Some(match sum.input.code_first_line() {
+            Some(first) => format!("{bg} \u{00b7} {first}"),
+            None => bg.to_owned(),
+        });
     }
     format_script_counts(&sum.execute()?.script)
 }
