@@ -126,41 +126,56 @@ pub fn owned_by<'a>(host: &'a dyn SubagentsHost, session: &'a str) -> impl Itera
 }
 
 #[derive(Clone)]
-struct CachedScriptCall {
-    mi: usize,
-    pi: usize,
-    job_id: String,
-    label: Option<String>,
+enum ScriptScanEntry {
+    Call { mi: usize, pi: usize, job_id: String, label: Option<String> },
+    Finished { mi: usize, job_id: String },
 }
 
-thread_local! {
-    static SCRIPT_CALLS: std::cell::RefCell<crate::cache::TranscriptScanCache<CachedScriptCall>> =
-        std::cell::RefCell::new(crate::cache::TranscriptScanCache::new());
-}
-
-fn scan_script_calls(messages: &[Message], from: usize, out: &mut Vec<CachedScriptCall>) {
-    for (offset, m) in messages[from..].iter().enumerate() {
-        let Message::Assistant(a) = m else { continue };
-        let mi = from + offset;
-        for (pi, p) in a.parts.iter().enumerate() {
-            if let Part::Tool(t) = p
-                && t.status == ToolStatus::Completed
-                && t.name == "execute"
-                && let Some(job) = t.payload.summary().job_id_str()
-            {
-                out.push(CachedScriptCall {
-                    mi,
-                    pi,
-                    job_id: job.to_owned(),
-                    label: t.payload.summary().input.code_first_line().map(str::to_owned),
-                });
-            }
+impl ScriptScanEntry {
+    fn mi(&self) -> usize {
+        match self {
+            Self::Call { mi, .. } | Self::Finished { mi, .. } => *mi,
         }
     }
 }
 
-fn script_calls_for(host: &dyn SubagentsHost, id: &str) -> Vec<CachedScriptCall> {
-    SCRIPT_CALLS.with_borrow_mut(|c| c.scan(host, id, |c| c.mi, scan_script_calls))
+thread_local! {
+    static SCRIPT_CALLS: std::cell::RefCell<crate::cache::TranscriptScanCache<ScriptScanEntry>> =
+        std::cell::RefCell::new(crate::cache::TranscriptScanCache::new());
+}
+
+fn scan_script_calls(messages: &[Message], from: usize, out: &mut Vec<ScriptScanEntry>) {
+    for (offset, m) in messages[from..].iter().enumerate() {
+        let mi = from + offset;
+        match m {
+            Message::Notice(n) => {
+                if let opencode_kit::model::NoticeKind::Job { id, .. } = &n.kind {
+                    out.push(ScriptScanEntry::Finished { mi, job_id: id.clone() });
+                }
+            }
+            Message::Assistant(a) => {
+                for (pi, p) in a.parts.iter().enumerate() {
+                    if let Part::Tool(t) = p
+                        && t.status == ToolStatus::Completed
+                        && t.name == "execute"
+                        && let Some(job) = t.payload.summary().job_id_str()
+                    {
+                        out.push(ScriptScanEntry::Call {
+                            mi,
+                            pi,
+                            job_id: job.to_owned(),
+                            label: t.payload.summary().input.code_first_line().map(str::to_owned),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn script_calls_for(host: &dyn SubagentsHost, id: &str) -> Vec<ScriptScanEntry> {
+    SCRIPT_CALLS.with_borrow_mut(|c| c.scan(host, id, ScriptScanEntry::mi, scan_script_calls))
 }
 
 /// The open session's own Code Mode scripts running in the background, oldest first
@@ -171,16 +186,24 @@ pub fn scripts(host: &dyn SubagentsHost, id: &str) -> Vec<Script> {
     if running.is_empty() {
         return Vec::new();
     }
-    let calls = script_calls_for(host, id);
+    let entries = script_calls_for(host, id);
     let mut named: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    for c in &calls {
-        named.insert(c.job_id.as_str(), c.label.as_deref());
+    let mut finished = std::collections::HashSet::new();
+    for e in &entries {
+        match e {
+            ScriptScanEntry::Call { job_id, label, .. } => {
+                named.insert(job_id.as_str(), label.as_deref());
+            }
+            ScriptScanEntry::Finished { job_id, .. } => {
+                finished.insert(job_id.as_str());
+            }
+        }
     }
     // Every script runs as a job, so one still in the foreground only counts once its `execute`
     // call has ended with the job's id (opencode#65303).
     let mut out: Vec<Script> = running
         .into_iter()
-        .filter(|j| named.contains_key(j.id.as_str()))
+        .filter(|j| named.contains_key(j.id.as_str()) && !finished.contains(j.id.as_str()))
         .map(|j| Script {
             id: j.id.clone(),
             session: id.to_owned(),
@@ -197,11 +220,14 @@ const MAX_SCRIPT_PREVIEW_BYTES: usize = 8192;
 /// Materializes the initiating `execute` call's `code` for background script `job_id` on demand
 /// (only when its activity row is opened), normalized and bounded for the detail popover.
 pub fn script_code(host: &dyn SubagentsHost, session: &str, job_id: &str) -> Option<String> {
-    let calls = script_calls_for(host, session);
-    let call = calls.iter().rev().find(|c| c.job_id == job_id)?;
+    let entries = script_calls_for(host, session);
+    let (mi, pi) = entries.iter().rev().find_map(|e| match e {
+        ScriptScanEntry::Call { mi, pi, job_id: j, .. } if j == job_id => Some((*mi, *pi)),
+        _ => None,
+    })?;
     let t = host.transcript(session)?;
-    let Message::Assistant(a) = t.messages.get(call.mi)? else { return None };
-    let Part::Tool(tool) = a.parts.get(call.pi)? else { return None };
+    let Message::Assistant(a) = t.messages.get(mi)? else { return None };
+    let Part::Tool(tool) = a.parts.get(pi)? else { return None };
     let input = tool.payload.input();
     let raw = input["code"].as_str()?;
     Some(format_script_preview(raw))
