@@ -110,15 +110,38 @@ pub fn present_subagent(
 pub fn present_script(
     p: &Pal,
     outcome: opencode_kit::model::Outcome,
-    status: TileStatus,
+    _status: TileStatus,
 ) -> SubagentPresentation {
     use opencode_kit::model::Outcome;
-    let stage = match outcome {
-        Outcome::Completed => SubagentStage::Done,
-        Outcome::Error => SubagentStage::Failed,
-        Outcome::Cancelled => SubagentStage::Stopped,
-    };
-    present_subagent(p, stage, status, "")
+    match outcome {
+        Outcome::Completed => {
+            let w = opencode_i18n::t!("session.child.status.succeeded");
+            SubagentPresentation {
+                tile_state: TileState::Done,
+                inline_verb: None,
+                right_word: Some(RightWord::Status(w, p.success)),
+                a11y_word: opencode_i18n::t!("ui.timeline.subagent.completed"),
+            }
+        }
+        Outcome::Error => {
+            let w = opencode_i18n::t!("ui.toolErrorCard.failed");
+            SubagentPresentation {
+                tile_state: TileState::Failed,
+                inline_verb: None,
+                right_word: Some(RightWord::Alert(w, p.danger)),
+                a11y_word: w,
+            }
+        }
+        Outcome::Cancelled => {
+            let w = opencode_i18n::t!("ui.timeline.event.stopped");
+            SubagentPresentation {
+                tile_state: TileState::Stopped,
+                inline_verb: None,
+                right_word: Some(RightWord::Alert(w, p.warning)),
+                a11y_word: w,
+            }
+        }
+    }
 }
 
 fn format_duration(ms: i64, running: bool) -> String {

@@ -343,8 +343,8 @@ fn render_notice<S: TimelineHost>(s: &S, p: &Pal, style: NoticeStyle, row_key: &
         NoticeStyle::Classic => {
             let (m, ink) = match ctx.outcome {
                 Outcome::Error => (Mark::Failed, p.danger),
-                Outcome::Cancelled => (Mark::Stopped, p.cancelled),
-                Outcome::Completed => (Mark::Completed, p.v2.text_code_accent),
+                Outcome::Cancelled => (Mark::Stopped, p.warning),
+                Outcome::Completed => (Mark::Completed, p.success),
             };
             // The label keeps its width; a long command gives way, cut by its fade.
             let mut kids = vec![text(full_label).key("label").font(UI_MED).color(ink)];

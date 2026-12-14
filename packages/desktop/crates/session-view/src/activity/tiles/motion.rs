@@ -310,18 +310,20 @@ pub(super) fn corner_badge(
     let pip_wrap = |inner: El| (Cutout::Pip, badge_wrap(top, PIP_CENTER, PIP, inner));
     let grid_wrap = |inner: El| (Cutout::Grid2, badge_wrap(top, GRID_CENTER, GRID_BOX, inner));
     let dot = |c: Color| pip_wrap(el().size(PIP, PIP).radius(PIP / 2.0).fill(c));
+    let script_or_shell = matches!(kind, TileKind::Script | TileKind::Shell);
+    let run_color = if script_or_shell { p.info } else { p.icon };
     match state {
         TileState::Waiting => Some(dot(p.warning)),
         TileState::Failed => Some(dot(p.danger)),
         TileState::Running => match opts.running {
             TileRunning::CornerSpinner => {
-                let mut arc = icon(&RUN_ARC, PIP).key("arc").absolute(0.0, 0.0).color(p.icon);
+                let mut arc = icon(&RUN_ARC, PIP).key("arc").absolute(0.0, 0.0).color(run_color);
                 if !opts.reduced_motion {
                     arc = arc.looping(LoopSpec::rotation(0.9).fps(TILE_FPS));
                 }
                 let inner = el()
                     .size(PIP, PIP)
-                    .child(icon(&RUN_RING, PIP).key("ring").absolute(0.0, 0.0).color(p.icon).opacity(0.28))
+                    .child(icon(&RUN_RING, PIP).key("ring").absolute(0.0, 0.0).color(run_color).opacity(0.28))
                     .child(arc);
                 Some(pip_wrap(inner))
             }
@@ -329,7 +331,7 @@ pub(super) fn corner_badge(
                 // Hoist `.key("soft-dot")` onto a static wrapper so the cycling leaf stays unkeyed
                 // for `loop_step` while keeping distinct identity from `Waiting`/`Failed` dots.
                 let dot = with_cycle(
-                    el().size(SOFT_DOT, SOFT_DOT).radius(SOFT_DOT / 2.0).fill(p.icon).a11y_hidden(),
+                    el().size(SOFT_DOT, SOFT_DOT).radius(SOFT_DOT / 2.0).fill(run_color).a11y_hidden(),
                     dot_cycle(opts.stagger),
                     DOT_STILL,
                     opts.reduced_motion,
@@ -347,13 +349,15 @@ pub(super) fn corner_badge(
             | TileRunning::Calm => None,
         },
         TileState::Done if opts.status == TileStatus::CheckPip && matches!(kind, TileKind::Subagent | TileKind::Script) => {
-            Some(pip_wrap(icon(&DONE_CHECK, PIP).key("done-check").color(p.icon).opacity(0.78)))
+            let color = if kind == TileKind::Script { p.success } else { p.icon };
+            Some(pip_wrap(icon(&DONE_CHECK, PIP).key("done-check").color(color).opacity(0.92)))
         }
         TileState::Updated if opts.status == TileStatus::CheckPip && kind == TileKind::Subagent => {
             Some(pip_wrap(icon(&UPDATE_RING, PIP).key("upd-ring").color(p.icon).opacity(0.78)))
         }
         TileState::Stopped if opts.status == TileStatus::CheckPip => {
-            let sq = el().key("stop-sq").size(5.0, 5.0).radius(1.1).fill(p.icon_muted);
+            let color = if script_or_shell { p.warning } else { p.icon_muted };
+            let sq = el().key("stop-sq").size(5.0, 5.0).radius(1.1).fill(color);
             Some((Cutout::Stop, badge_wrap(top, PIP_CENTER, 5.0, sq)))
         }
         TileState::Idle | TileState::Updated | TileState::Done | TileState::Stopped => None,
