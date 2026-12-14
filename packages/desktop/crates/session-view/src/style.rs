@@ -119,13 +119,13 @@ pub(crate) fn thought_height_hint(parts: &[ThoughtPart]) -> f32 {
 /// (`opencode#65246`, matching open tool groups in `turns::group` and `compaction::quiet_view`).
 #[allow(clippy::too_many_arguments)]
 pub fn reasoning_at<S: TimelineHost>(s: &S, p: &Pal, key: &str, parts: &[ThoughtPart], secs: Option<i64>, thinking: bool, open: bool, fade: f32, sticky: f32) -> El {
-    reasoning_in_row(s, p, key, None, parts, &[], secs, thinking, open, fade, sticky)
+    reasoning_in_row(s, p, key, None, parts, &[], secs.map(|n| n * 1000), None, thinking, open, fade, sticky)
 }
 
 /// Like [`reasoning_at`], naming the owning timeline row (`row_key`) when it is not the default
 /// standalone `th-{msg}-{index}` (for example a thought-only `c-*` group or a nested `r-*` step).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_key: Option<&str>, parts: &[ThoughtPart], stream_meta: &[ThoughtStreamMeta], secs: Option<i64>, thinking: bool, open: bool, fade: f32, sticky: f32) -> El {
+pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_key: Option<&str>, parts: &[ThoughtPart], stream_meta: &[ThoughtStreamMeta], took_ms: Option<i64>, tokens: Option<u64>, thinking: bool, open: bool, fade: f32, sticky: f32) -> El {
     let streaming = thinking;
     // What it shows untouched: Timeline detail's Thinking setting, live and settled alike.
     let default_open = s.timeline_detail().expanded(crate::detail::Category::Thinking);
@@ -144,15 +144,32 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
     // once settled (hidden when open so the trigger never repeats the bold heading in the body).
     let raw_heading = parts.iter().rev().find_map(|part| part.body.heading());
     let heading = (!open).then_some(raw_heading.as_deref()).flatten();
-    let settled_secs = (!streaming).then_some(secs).flatten().filter(|&n| n > 0);
-    let duration = settled_secs.map(|n| crate::turns::elapsed(n * 1000));
-    let long_duration = settled_secs.is_some_and(|n| n >= 10);
-    let label = match (streaming, heading, duration.as_deref()) {
+    let settled_ms = (!streaming).then_some(took_ms).flatten().map(|ms| ms.max(0));
+    let duration = settled_ms.map(|ms| {
+        if ms < 1000 {
+            format!("{ms}ms")
+        } else {
+            let rounded_secs = (ms as f64 / 1000.0).round() as i64;
+            crate::turns::elapsed(rounded_secs * 1000)
+        }
+    });
+    let tok_label = (!streaming)
+        .then_some(tokens)
+        .flatten()
+        .filter(|&n| n > 0)
+        .map(|n| format!("{} tok", crate::compaction::compact(n)));
+    let meta = match (duration.as_deref(), tok_label.as_deref()) {
+        (Some(d), Some(t)) => Some(format!("{d} \u{00b7} {t}")),
+        (Some(d), None) => Some(d.to_owned()),
+        (None, Some(t)) => Some(t.to_owned()),
+        (None, None) => None,
+    };
+    let label = match (streaming, heading, meta.as_deref()) {
         (true, Some(head), _) => format!("{thinking_word} {head}"),
         (true, None, _) => thinking_word.to_string(),
-        (false, Some(head), Some(took)) => format!("{thought_word} {head} \u{00b7} {took}"),
+        (false, Some(head), Some(m)) => format!("{thought_word} {head} \u{00b7} {m}"),
         (false, Some(head), None) => format!("{thought_word} {head}"),
-        (false, None, Some(took)) => format!("{thought_word} {took}"),
+        (false, None, Some(m)) => format!("{thought_word} {m}"),
         (false, None, None) => thought_word.to_string(),
     };
     let tnum = UI.features("'tnum' 1");
@@ -178,12 +195,12 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
         })
         .build();
     trigger = trigger.child(title.key("thought"));
-    if raw_heading.is_some() || duration.is_some() {
-        let secondary = match (open, raw_heading.as_deref(), duration.as_deref()) {
-            (false, Some(head), Some(took)) if long_duration => format!("{head}\t\u{00b7} {took}"),
-            (false, Some(head), _) => head.to_owned(),
-            (false, None, Some(took)) if long_duration => format!("\t{took}"),
-            (true, _, Some(took)) => format!("\t{took}"),
+    if raw_heading.is_some() || meta.is_some() {
+        let secondary = match (open, raw_heading.as_deref(), meta.as_deref()) {
+            (false, Some(head), Some(m)) => format!("{head}\t\u{00b7} {m}"),
+            (false, Some(head), None) => head.to_owned(),
+            (false, None, Some(m)) => format!("\t{m}"),
+            (true, _, Some(m)) => format!("\t{m}"),
             _ => String::new(),
         };
         let sec_label = secondary.trim_start_matches('\t').replace('\t', " ");
@@ -216,8 +233,8 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
                 .face(&render_face).measure(&measure_face).build().key("heading"),
         );
     }
-    if !open && let Some(took) = &duration {
-        trigger = trigger.help(format!("{thought_word} \u{00b7} {took}")).help_above().help_anchor("thought");
+    if !open && let Some(m) = &meta {
+        trigger = trigger.help(format!("{thought_word} \u{00b7} {m}")).help_above().help_anchor("thought");
     }
     // A row whose thoughts are all empty is neither expandable nor clickable (`hideDetails`).
     let hold = format!("{key}/head");

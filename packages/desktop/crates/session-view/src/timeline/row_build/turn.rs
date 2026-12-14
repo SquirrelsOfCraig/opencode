@@ -204,20 +204,20 @@ impl RowSpec {
                             let mut h = DefaultHasher::new();
                             1u8.hash(&mut h);
                             for (i, (st, loc)) in steps.iter().zip(group.iter()).enumerate() {
-                                if let Step::Thought { msg, index, body, took_ms, started } = st {
+                                if let Step::Thought { msg, index, body, took_ms, started, tokens } = st {
                                     let part_streaming = live && took_ms.is_none();
                                     if !part_streaming && body.is_settled() {
                                         let m = body.may_have_math();
                                         let d = body.may_have_mermaid();
                                         has_math |= m;
                                         has_mermaid |= d;
-                                        (0u8, msg, index, body.len(), body.content_hash(), m, d, took_ms, started).hash(&mut h);
+                                        (0u8, msg, index, body.len(), body.content_hash(), m, d, took_ms, started, tokens).hash(&mut h);
                                     } else {
                                         let cow = body.as_cow();
                                         let (scan, meta) = stream_key::reasoning_scan_and_meta(s, t, start + loc.entry as usize, loc.part as usize, msg, &self.key, cow.as_ref(), part_streaming);
                                         has_math |= scan.has(FLAG_MATH);
                                         has_mermaid |= scan.has(FLAG_MERMAID);
-                                        (1u8, msg, index, scan.hash, body.len(), took_ms, started).hash(&mut h);
+                                        (1u8, msg, index, scan.hash, body.len(), took_ms, started, tokens).hash(&mut h);
                                         stream_meta.resize(i, crate::style::ThoughtStreamMeta::default());
                                         stream_meta.push(meta);
                                     }
@@ -228,11 +228,22 @@ impl RowSpec {
                         } else {
                             let eff_thinking = live && (*thinking || steps.iter().any(|st| matches!(st, Step::Thought { took_ms: None, .. })));
                             let took: Option<i64> = steps.iter().map(|st| match st { Step::Thought { took_ms, .. } => *took_ms, _ => None }).sum();
-                            let secs = took.filter(|&ms| !eff_thinking && ms >= 1000).map(|ms| (ms as f64 / 1000.0).round() as i64);
+                            let took_ms = took.filter(|_| !eff_thinking);
+                            let total_tokens: u64 = {
+                                let mut acc = 0u64;
+                                let mut prev = "";
+                                for st in &steps {
+                                    if let Step::Thought { msg: m, tokens: Some(tok), .. } = st && *m != prev {
+                                        prev = m;
+                                        acc = acc.saturating_add(*tok);
+                                    }
+                                }
+                                acc
+                            };
                             let has_details = steps.iter().any(|st| matches!(st, Step::Thought { body, .. } if !body.is_blank()));
                             let raw_heading = steps.iter().rev().find_map(|st| match st { Step::Thought { body, .. } => body.heading(), _ => None });
                             let mut h = DefaultHasher::new();
-                            (0u8, msg, index, eff_thinking, secs, has_details, raw_heading).hash(&mut h);
+                            (0u8, msg, index, eff_thinking, took_ms, (!eff_thinking).then_some(total_tokens), has_details, raw_heading).hash(&mut h);
                             h.finish()
                         };
                         let copied = (open || shutting).then(|| crate::copied::stamp(s));

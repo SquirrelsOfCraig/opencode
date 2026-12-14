@@ -180,22 +180,30 @@ pub fn thoughts<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], live: bool, thi
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn thoughts_in_row<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], stream_meta: &[ThoughtStreamMeta], live: bool, thinking: bool, fade: f32, sticky: f32, row_key: Option<&str>) -> El {
-    let Some(Step::Thought { msg, index, body: first_body, took_ms: first_took, .. }) = steps.first() else { return col() };
+    let Some(Step::Thought { msg, index, body: first_body, took_ms: first_took, tokens: first_tokens, .. }) = steps.first() else { return col() };
     let (single_part, many_parts);
-    let (thinking, took, parts): (bool, Option<i64>, &[ThoughtPart]) = if steps.len() == 1 {
+    let (thinking, took, total_tokens, parts): (bool, Option<i64>, Option<u64>, &[ThoughtPart]) = if steps.len() == 1 {
         single_part = [ThoughtPart { body: first_body, streaming: live && first_took.is_none() }];
-        (thinking || (live && first_took.is_none()), *first_took, &single_part)
+        (thinking || (live && first_took.is_none()), *first_took, *first_tokens, &single_part)
     } else {
         let mut any_unfinished = false;
         let mut sum: Option<i64> = Some(0);
+        let mut tok_sum = 0u64;
+        let mut prev_msg = "";
         let mut collected = Vec::with_capacity(steps.len());
         for st in steps {
             match st {
-                Step::Thought { body, took_ms, .. } => {
+                Step::Thought { msg: step_msg, body, took_ms, tokens, .. } => {
                     if took_ms.is_none() {
                         any_unfinished = true;
                     }
                     sum = sum.zip(*took_ms).map(|(acc, ms)| acc + ms);
+                    if *step_msg != prev_msg {
+                        prev_msg = step_msg;
+                        if let Some(t) = tokens {
+                            tok_sum = tok_sum.saturating_add(*t);
+                        }
+                    }
                     collected.push(ThoughtPart { body, streaming: live && took_ms.is_none() });
                 }
                 _ => {
@@ -204,14 +212,13 @@ pub(super) fn thoughts_in_row<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], s
             }
         }
         many_parts = collected;
-        (thinking || (live && any_unfinished), sum, &many_parts)
+        (thinking || (live && any_unfinished), sum, (tok_sum > 0).then_some(tok_sum), &many_parts)
     };
-    // What they took together, added up before it's rounded (`thought.tsx:24-31`); sub-second
-    // runs (`< 1000 ms`) omit a `"0s"` subtitle.
-    let secs = took.filter(|&ms| !thinking && ms >= 1000).map(|ms| (ms as f64 / 1000.0).round() as i64);
+    let took_ms = took.filter(|_| !thinking);
+    let tokens = total_tokens.filter(|_| !thinking);
     with_key(format_args!("r-{msg}-{index}"), |key| {
         let open = crate::disclosure::is_open(s, key, s.timeline_detail().expanded(Category::Thinking));
-        reasoning_in_row::<S>(s, p, key, row_key, parts, stream_meta, secs, thinking, open, fade, sticky).key(key)
+        reasoning_in_row::<S>(s, p, key, row_key, parts, stream_meta, took_ms, tokens, thinking, open, fade, sticky).key(key)
     })
 }
 
