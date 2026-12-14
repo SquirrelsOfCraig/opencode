@@ -97,6 +97,7 @@ import { SendMessageTool } from "../tool/plugin/send-message.js"
 import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
 import { CancelTool } from "../tool/plugin/cancel.js"
 import { WaitTool } from "../tool/plugin/wait.js"
+import { WaitAgentTool } from "../tool/plugin/wait-agent.js"
 import { SessionSearchTools } from "../tool/plugin/session-search.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
@@ -254,6 +255,7 @@ const pre = [
   AutomationTools.Plugin,
   CancelTool.Plugin,
   WaitTool.Plugin,
+  WaitAgentTool.Plugin,
   CdTool.Plugin,
   MachineTools.Plugin,
   CrossSessionTools.Plugin,
