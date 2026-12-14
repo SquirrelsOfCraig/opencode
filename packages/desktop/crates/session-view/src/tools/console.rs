@@ -49,7 +49,7 @@ pub fn shell<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     });
     let t = Trigger {
         title: opencode_i18n::t!("ui.tool.shell").into(), compact: true, subtitle, code: !writing,
-        console_command: !command.is_empty() && inline, tag: outcome(c), ..Default::default()
+        console_command: !command.is_empty() && inline, tag: outcome(c).map(|(l, d, _)| (l, d)), tag_tone: outcome(c).map(|(_, _, tone)| tone), ..Default::default()
     };
     if out_len > log::INLINE {
         // Size and the recovery action are useful even while shut. Opening this card changes
@@ -204,20 +204,32 @@ impl CommandFold {
 
 /// How a command ended, where it did not succeed (`shellOutcome`): stopped, timed out, or the
 /// exit code.
-fn outcome(c: &Call) -> Option<(String, bool)> {
+fn outcome(c: &Call) -> Option<(String, bool, crate::activity::TagTone)> {
+    use crate::activity::TagTone;
     if c.is_stopped() {
-        return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false));
+        return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false, TagTone::Warning));
     }
     let sum = c.summary();
     if sum.interrupted || sum.meta_status() == Some("killed") {
-        return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false));
+        return Some((opencode_i18n::t!("ui.timeline.shell.stopped").to_owned(), false, TagTone::Warning));
     }
     if sum.timeout || sum.meta_status() == Some("timeout") {
-        return Some((opencode_i18n::t!("ui.timeline.shell.timedOut").to_owned(), true));
+        return Some((opencode_i18n::t!("ui.timeline.shell.timedOut").to_owned(), true, TagTone::Danger));
     }
-    sum.exit()
-        .filter(|e| *e != 0)
-        .map(|e| (opencode_i18n::t!("ui.timeline.shell.exit", code = e), true))
+    if let Some(e) = sum.exit().filter(|e| *e != 0) {
+        return Some((opencode_i18n::t!("ui.timeline.shell.exit", code = e), true, TagTone::Danger));
+    }
+    match *c.status {
+        opencode_kit::model::ToolStatus::Pending | opencode_kit::model::ToolStatus::Running => {
+            Some((opencode_i18n::t!("session.child.status.running").to_owned(), false, TagTone::Info))
+        }
+        opencode_kit::model::ToolStatus::Error => {
+            Some((opencode_i18n::t!("ui.toolErrorCard.failed").to_owned(), true, TagTone::Danger))
+        }
+        opencode_kit::model::ToolStatus::Completed => {
+            Some((opencode_i18n::t!("session.child.status.succeeded").to_owned(), false, TagTone::Success))
+        }
+    }
 }
 
 /// The shell a shell call's console reads its output from, and whether it reads it again each

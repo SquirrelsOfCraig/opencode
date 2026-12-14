@@ -48,13 +48,30 @@ pub(crate) fn tag_width(label: &str) -> f32 {
     rune::text::measure(label, &[], TAG, None).0 + 2.0 * BADGE_PX
 }
 
+/// Semantic color tone for [`status_tag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagTone {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
 /// Desktop's `Badge` after a row's words: "Failed", "Exit 1", "Stopped". `danger` in the
 /// danger state's colours, else neutral whisper tint.
 pub fn tag(p: &Pal, label: &str, danger: bool) -> El {
-    let (fill, ring, ink) = if danger {
-        (p.danger_bg, p.danger_border, p.danger)
-    } else {
-        (whisper_tint(p), p.border, p.muted)
+    status_tag(p, label, if danger { TagTone::Danger } else { TagTone::Neutral })
+}
+
+/// Like [`tag`], with an explicit semantic status tone.
+pub fn status_tag(p: &Pal, label: &str, tone: TagTone) -> El {
+    let (fill, ring, ink) = match tone {
+        TagTone::Neutral => (whisper_tint(p), p.border, p.muted),
+        TagTone::Info => (p.info.alpha(0.12), p.info.alpha(0.32), p.info),
+        TagTone::Success => (p.success.alpha(0.12), p.success.alpha(0.32), p.success),
+        TagTone::Warning => (p.warning.alpha(0.12), p.warning.alpha(0.32), p.warning),
+        TagTone::Danger => (p.danger_bg, p.danger_border, p.danger),
     };
     micro_badge(p, format!("tag-{label}"), fill, ring, text(label.to_owned()).font(TAG).color(ink))
 }

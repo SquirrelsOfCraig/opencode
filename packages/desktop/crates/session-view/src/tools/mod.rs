@@ -427,6 +427,8 @@ pub struct Trigger {
     /// A tag at the end of the line, and whether it reads as a failure: how a command ended when
     /// it did not succeed (`timeline-next/tools/shell.tsx`'s `shellOutcome`).
     pub tag: Option<(String, bool)>,
+    /// Optional explicit semantic tone for `tag` (`Info`, `Success`, `Warning`, `Danger`).
+    pub tag_tone: Option<crate::activity::TagTone>,
 }
 
 /// What a trigger does when pressed.
@@ -493,7 +495,8 @@ fn trigger_line<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, 
     let badge = codemode::repeat_badge(p, c.summary().repeat_count());
     let decorated = t.tag.is_some() || badge.is_some();
     if let Some((label, danger)) = t.tag {
-        words = words.child(crate::activity::tag(p, &label, danger));
+        let tone = t.tag_tone.unwrap_or(if danger { crate::activity::TagTone::Danger } else { crate::activity::TagTone::Neutral });
+        words = words.child(crate::activity::status_tag(p, &label, tone));
     }
     if let Some(badge) = badge { words = words.child(badge); }
     let mut button = row().key(id.clone()).h(28.0).gap(if t.compact { 6.0 } else { 0.0 }).center_y().shrink().min_w(0.0).frame_motion(INSTANT);
