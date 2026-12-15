@@ -14,7 +14,12 @@ use std::rc::Rc;
 
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabStrip};
 
+mod cache;
 mod drafts;
+#[cfg(feature = "perf-monitor")]
+pub(crate) use cache::cache_bytes;
+pub(crate) use cache::rest_trim;
+use cache::{ConsolidatedCached, PartitionCached, StampKey, with_consolidated, with_partition};
 use drafts::{draft_tabs, drafts_section};
 use super::recent_view::{self, GroupBy, RecentStatus, ViewGroup, ViewRow};
 use super::rows::{RECENT_ROW_GAP as ROW_GAP, RECENT_ROW_H as ROW_H, RECENT_TWO_LINE_H as TWO_LINE_H, RecentLine, section_title};
@@ -28,16 +33,6 @@ use opencode_i18n::t;
 /// `RECENT_WINDOW_MS` and `RECENT_VISIBLE_LIMIT`.
 const WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) const VISIBLE: usize = 30;
-
-type CellVer = (u64, u64);
-type StampKey = (CellVer, CellVer, CellVer, u64, i64);
-struct PartitionCached { server: String, key: StampKey, pinned: Vec<usize>, visible: Vec<usize>, more: bool }
-struct ConsolidatedCached { server: String, key: StampKey, pins: Option<CellVer>, all: Vec<usize>, limit: usize, more: bool }
-
-thread_local! {
-    static PARTITION_CACHE: std::cell::RefCell<Option<PartitionCached>> = const { std::cell::RefCell::new(None) };
-    static CONSOLIDATED_CACHE: std::cell::RefCell<Option<ConsolidatedCached>> = const { std::cell::RefCell::new(None) };
-}
 
 /// Touches non-cost `Tracked` dependencies up front so cache hits keep enclosing regions subscribed
 /// while ignoring pure `SessionInfo.cost` and `recent_page` writes (structural session and recency
@@ -66,8 +61,10 @@ fn partition(s: &App) -> (Vec<&SessionInfo>, Vec<&SessionInfo>, bool) {
     }
     let stamp = stamp_key(s);
     let sessions: &[SessionInfo] = rune::Tracked::untracked(&s.sessions);
-    PARTITION_CACHE.with_borrow_mut(|slot| {
-        if !slot.as_ref().is_some_and(|c| c.key == stamp && c.server == here.as_str()) {
+    with_partition(
+        here,
+        stamp,
+        || {
             let shown = |i: &SessionInfo| !preferences::hidden(here, &i.id);
             let pinned: Vec<usize> = s.project_state.recent.pins.iter()
                 .filter_map(|k| super::state::split(k))
@@ -84,11 +81,11 @@ fn partition(s: &App) -> (Vec<&SessionInfo>, Vec<&SessionInfo>, bool) {
                 .collect();
             let (limit, more) = sort_and_window(s, sessions, &mut visible, stamp.4);
             visible.truncate(limit);
-            *slot = Some(PartitionCached { server: here.as_str().to_owned(), key: stamp, pinned, visible, more });
-        }
-        let c = slot.as_ref().expect("populated above");
-        (c.pinned.iter().map(|&i| &sessions[i]).collect(), c.visible.iter().map(|&i| &sessions[i]).collect(), c.more)
-    })
+            visible.shrink_to_fit();
+            PartitionCached { server: here.clone(), key: stamp, pinned, visible, more }
+        },
+        |c| (c.pinned.iter().map(|&i| &sessions[i]).collect(), c.visible.iter().map(|&i| &sessions[i]).collect(), c.more),
+    )
 }
 
 /// Visible UIDs for `Organize::Recent` in exact top-to-bottom order (Drafts -> Pinned -> Recent),
@@ -256,31 +253,36 @@ fn consolidated_groups(s: &App) -> (Vec<ViewGroup<&SessionInfo>>, bool) {
         (s.kernel.slots.cell_id(&crate::tabs::pins::PINS), s.kernel.slots.version(&crate::tabs::pins::PINS))
     });
     let sessions: &[SessionInfo] = rune::Tracked::untracked(&s.sessions);
-    let (visible, more) = CONSOLIDATED_CACHE.with_borrow_mut(|slot| {
-        if !slot.as_ref().is_some_and(|c| c.key == stamp && c.pins == pins && c.server == here.as_str()) {
+    let (visible, more) = with_consolidated(
+        here,
+        stamp,
+        pins,
+        || {
             let mut all: Vec<usize> = sessions.iter().enumerate()
                 .filter(|(_, i)| i.parent.is_none() && !i.is_archived() && !crate::view::is_automation(&i.title)
                     && !preferences::hidden(here, &i.id) && !crate::tabs::pins::holds_session(s, here, &i.id))
                 .map(|(idx, _)| idx)
                 .collect();
             let (limit, more) = sort_and_window(s, sessions, &mut all, stamp.4);
-            *slot = Some(ConsolidatedCached { server: here.as_str().to_owned(), key: stamp, pins, all, limit, more });
-        }
-        let c = slot.as_ref().expect("populated above");
-        let end = c.limit.min(c.all.len());
-        let mut visible: Vec<&SessionInfo> = c.all[..end].iter().map(|&i| &sessions[i]).collect();
-        // Status grouping includes older sessions that need attention or are running (the old Inbox).
-        if view.group_by == GroupBy::Status {
-            let shown: HashSet<&str> = visible.iter().map(|i| i.id.as_str()).collect();
-            for &idx in &c.all[end..] {
-                let ses = &sessions[idx];
-                if !shown.contains(ses.id.as_str()) && matches!(recent_status(s, here, &ses.id), RecentStatus::Attention | RecentStatus::Working) {
-                    visible.push(ses);
+            all.shrink_to_fit();
+            ConsolidatedCached { server: here.clone(), key: stamp, pins, all, limit, more }
+        },
+        |c| {
+            let end = c.limit.min(c.all.len());
+            let mut visible: Vec<&SessionInfo> = c.all[..end].iter().map(|&i| &sessions[i]).collect();
+            // Status grouping includes older sessions that need attention or are running (the old Inbox).
+            if view.group_by == GroupBy::Status {
+                let shown: HashSet<&str> = visible.iter().map(|i| i.id.as_str()).collect();
+                for &idx in &c.all[end..] {
+                    let ses = &sessions[idx];
+                    if !shown.contains(ses.id.as_str()) && matches!(recent_status(s, here, &ses.id), RecentStatus::Attention | RecentStatus::Working) {
+                        visible.push(ses);
+                    }
                 }
             }
-        }
-        (visible, c.more)
-    });
+            (visible, c.more)
+        },
+    );
     let servers: Vec<(String, String)> = crate::servers::registry::visible(s)
         .into_iter()
         .map(|e| (e.key().as_str().to_owned(), crate::servers::registry::label(&e.conn)))
@@ -488,15 +490,22 @@ struct GroupHeader {
 /// Virtualized session list inside `recent-scroll` (using Rune's native `.virtual_rows`, matching
 /// `inbox.rs`): windows against `recent-scroll` directly using real measured row heights and
 /// scroll anchoring, avoiding nested `TabStrip` scrollers and their viewport-offset band bug.
-fn virtual_list(
-    p: &Pal,
-    list_key: &'static str,
-    here: opencode_kit::servers::ServerKey,
-    lines: Vec<RecentLine<GroupHeader>>,
-    consolidated: bool,
-    hide_avatars: bool,
-    estimate: f32,
-) -> El {
+fn emit_recent_key(line: &RecentLine<GroupHeader>, emit: &mut dyn FnMut(&str)) {
+    match line {
+        RecentLine::Session { vkey, .. } => emit(vkey),
+        RecentLine::More => emit("rg-more"),
+        h @ RecentLine::Header { key, .. } => {
+            let mut b = [0u8; 128];
+            if let Some(d) = 8usize.checked_add(key.len()).and_then(|e| b.get_mut(8..e)) {
+                d.copy_from_slice(key.as_bytes()); b[..8].copy_from_slice(b"rg-head-");
+                if let Ok(s) = std::str::from_utf8(&b[..8 + key.len()]) { emit(s); return; }
+            }
+            emit(&h.key());
+        }
+    }
+}
+
+fn virtual_list(p: &Pal, list_key: &'static str, here: opencode_kit::servers::ServerKey, lines: Vec<RecentLine<GroupHeader>>, consolidated: bool, hide_avatars: bool, estimate: f32) -> El {
     let n = lines.len();
     let version = super::rows::recent_lines_version(&lines);
     let lines = Rc::new(lines);
@@ -508,10 +517,10 @@ fn virtual_list(
         .focus_group()
         .w_full()
         .growth(rune::GrowthSpec::default())
-        .virtual_rows(
+        .virtual_rows_key_with(
             n,
             estimate,
-            move |_: &App, i| keys[i].key().into(),
+            move |_: &App, i, emit| emit_recent_key(&keys[i], emit),
             move |s: &App, i| {
                 let above = super::rows::recent_space_above(&built, i);
                 let child = match &built[i] {

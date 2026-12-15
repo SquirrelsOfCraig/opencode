@@ -88,7 +88,7 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
             // Snapshot pre-removal inbox order before `react_live` mutates `sessions`, then
             // let Inbox layout open the successor on server-pushed `session.deleted` / `session.archived`
             // (`packages/app/src/shell/tabs/tabs.tsx:739-810`, `opencode#66558`).
-            if matches!(e.ty.as_str(), "session.deleted" | "session.archived") {
+            if matches!(e.ty.as_ref(), "session.deleted" | "session.archived") {
                 s.record_inbox_shown();
             }
             let deleted = (e.ty == "session.deleted")
@@ -118,6 +118,11 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
                 s.forget_session_queues(&ids);
                 crate::tabs::snooze::forget(s, &server, &ids);
                 moved = s.on_server_inbox_removed(&server, id, &ids, false, tx);
+                let closed_before = s.gestures.closed.entries().count();
+                s.gestures.closed.remove_on(&server, |cid| ids.iter().any(|d| d == cid));
+                if s.gestures.closed.entries().count() != closed_before {
+                    s.save_tabs();
+                }
                 if !moved {
                     let open_here = match &*s.route {
                         Route::Session { id: open, server: on } if *on == server => Some(open.clone()),
@@ -163,7 +168,7 @@ fn react_heard(s: &mut App, h: &crate::events::Heard, motion_wanted: bool, need_
             // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
             // archive here does (`tabs::strip_motion`), unless its page was showing: that
             // page changes, and lands at once.
-            if matches!(e.ty.as_str(), "session.deleted" | "session.archived") && !gone && !moved {
+            if matches!(e.ty.as_ref(), "session.deleted" | "session.archived") && !gone && !moved {
                 tx.animated();
             }
             reacted | gone | moved | marked_missing
@@ -435,7 +440,10 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 || shown_here
                 || (cost_changed && s.shows_session_usage(&sid));
         }
-        Incoming::Children { sessions, .. } => return s.children_listed(sessions) || link_changed,
+        Incoming::Children { parent, sessions } => {
+            let changed = crate::shell::navigation::subagents::note(s, &parent, !sessions.is_empty());
+            return s.children_listed(sessions) || changed || link_changed;
+        }
         Incoming::Messages { session, messages } => {
             s.pages.sync.server_read(&session);
             if s.queue.starts.has(&session) {
@@ -529,6 +537,20 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         Incoming::Event { ty, data } => {
             if crate::motion_log::wanted() { s.diag.motion_events.note(&ty); }
             return s.live_event(ty, data, tx);
+        }
+        Incoming::Delta(delta) => {
+            if crate::motion_log::wanted() { s.diag.motion_events.note(delta.event_type()); }
+            let crate::events::Heard::Event(e) = s.apply_shared(Incoming::Delta(delta)) else {
+                return false;
+            };
+            return s.react_live(&e, tx);
+        }
+        Incoming::StepStreamed(step) => {
+            if crate::motion_log::wanted() { s.diag.motion_events.note(step.event_type()); }
+            let crate::events::Heard::Event(e) = s.apply_shared(Incoming::StepStreamed(step)) else {
+                return false;
+            };
+            return s.react_live(&e, tx);
         }
         Incoming::ToolProgress { session_id, assistant_message_id, id, location, raw_metadata, prepared } => {
             if crate::motion_log::wanted() { s.diag.motion_events.note("session.tool.progress"); }
@@ -681,7 +703,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             if let Some(changed) = s.created_ack(&mut info, tx) { return changed; }
             let id = info.id.clone();
             // A command sent from a draft started it: the draft's tab becomes its tab.
-            if let Some(draft) = s.promote_draft(&id, &info.directory) {
+            if let Some(draft) = s.promote_draft(&id, &info.directory, tx) {
                 s.composer_ext.pickers.promote_draft(&draft, &id);
                 crate::pickers::saved::save(s, &draft);
                 crate::pickers::saved::save(s, &id);

@@ -249,6 +249,10 @@ impl SseLineBuffer {
         }
     }
 
+    pub(in crate::client) fn estimated_bytes(&self) -> usize {
+        self.buf.capacity()
+    }
+
     /// Splits `bytes` on `\n`, calling `on_line` for each complete line (with trailing `\r`
     /// stripped) and enforcing [`FRAME_LIMIT`] (`32 MiB`) per line.
     pub(in crate::client) fn feed(
@@ -301,21 +305,7 @@ impl SseLineBuffer {
     }
 }
 
-/// Hot SSE delta stream kind decoded without a `serde_json::Value` DOM.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::client) enum DeltaKind {
-    Text,
-    Reasoning,
-}
-
-impl DeltaKind {
-    pub(in crate::client) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "session.text.delta",
-            Self::Reasoning => "session.reasoning.delta",
-        }
-    }
-}
+pub(in crate::client) use crate::client::DeltaKind;
 
 /// Zero-DOM borrowed representation of top-level `"location"` (`packages/schema/src/location.ts`).
 pub(in crate::client) struct BorrowedLocation<'a> {

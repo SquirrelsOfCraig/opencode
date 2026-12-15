@@ -9,9 +9,9 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use super::{EventLocation, Incoming, PreparedToolEvent};
+use super::{EventLocation, Incoming, PreparedToolEvent, StreamDelta, StreamStep};
 use crate::model::{PreparedToolCalled, PreparedToolFinish, PreparedToolPayload, PreparedToolProgress};
 use crate::wire_error::{WireError, WireKind};
 
@@ -103,19 +103,8 @@ fn owned_location(loc: BorrowedLocation<'_>) -> EventLocation {
     }
 }
 
-fn insert_event_location(map: &mut Map<String, Value>, location: Option<EventLocation>) {
-    if let Some(loc_in) = location {
-        let mut loc = Map::with_capacity(1 + usize::from(loc_in.workspace_id.is_some()));
-        loc.insert("directory".to_owned(), Value::String(loc_in.directory));
-        if let Some(ws) = loc_in.workspace_id {
-            loc.insert("workspaceID".to_owned(), Value::String(ws));
-        }
-        map.insert("eventLocation".to_owned(), Value::Object(loc));
-    }
-}
-
 /// Owned delta payload buffered while coalescing consecutive same-key delta frames within one
-/// socket read chunk before materializing a single `Incoming::Event`.
+/// socket read chunk before emitting a single zero-DOM `Incoming::Delta`.
 pub(super) struct OwnedDelta {
     kind: DeltaKind,
     location: Option<EventLocation>,
@@ -154,22 +143,16 @@ impl OwnedDelta {
     }
 
     pub(super) fn into_incoming(self) -> Incoming {
-        let cap = 3
-            + usize::from(self.ordinal.is_some())
-            + usize::from(self.part_id.is_some())
-            + usize::from(self.location.is_some());
-        let mut map = Map::with_capacity(cap);
-        map.insert("sessionID".to_owned(), Value::String(self.session_id));
-        map.insert("assistantMessageID".to_owned(), Value::String(self.assistant_message_id));
-        if let Some(ord) = self.ordinal {
-            map.insert("ordinal".to_owned(), Value::Number(ord.into()));
-        }
-        if let Some(pid) = self.part_id {
-            map.insert("partID".to_owned(), Value::String(pid));
-        }
-        map.insert("delta".to_owned(), Value::String(self.delta));
-        insert_event_location(&mut map, self.location);
-        Incoming::Event { ty: self.kind.as_str().to_owned(), data: Value::Object(map) }
+        Incoming::Delta(StreamDelta {
+            kind: self.kind,
+            session_id: self.session_id,
+            assistant_message_id: self.assistant_message_id,
+            ordinal: self.ordinal,
+            part_id: self.part_id,
+            delta: self.delta,
+            location: self.location,
+            hub_at_us: None,
+        })
     }
 }
 
@@ -184,15 +167,12 @@ impl ParsedFrame<'_> {
     pub(super) fn into_incoming(self) -> Incoming {
         match self {
             Self::Delta(delta) => OwnedDelta::from_borrowed(delta).into_incoming(),
-            Self::StepStreamed(step) => {
-                let location = step.location.map(owned_location);
-                let cap = 2 + usize::from(location.is_some());
-                let mut map = Map::with_capacity(cap);
-                map.insert("sessionID".to_owned(), Value::String(step.session_id.into_owned()));
-                map.insert("assistantMessageID".to_owned(), Value::String(step.assistant_message_id.into_owned()));
-                insert_event_location(&mut map, location);
-                Incoming::Event { ty: "session.step.streamed".to_owned(), data: Value::Object(map) }
-            }
+            Self::StepStreamed(step) => Incoming::StepStreamed(StreamStep {
+                session_id: step.session_id.into_owned(),
+                assistant_message_id: step.assistant_message_id.into_owned(),
+                location: step.location.map(owned_location),
+                hub_at_us: None,
+            }),
             Self::Other(incoming) => incoming,
         }
     }
@@ -231,6 +211,27 @@ impl FrameAccumulator {
             buf.clear();
             buf.shrink_to(LINE_SHRINK_FLOOR);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let buf_cap = match &self.state {
+            AccumulatorState::Idle { buf } => buf.capacity(),
+            AccumulatorState::Collecting { data } => data.capacity(),
+        };
+        let tool_bytes = self.tool_names.entries.iter().fold(
+            self.tool_names
+                .entries
+                .capacity()
+                .saturating_mul(size_of::<(String, String, String, String)>()),
+            |acc, (s, m, k, v)| {
+                acc.saturating_add(s.capacity())
+                    .saturating_add(m.capacity())
+                    .saturating_add(k.capacity())
+                    .saturating_add(v.capacity())
+            },
+        );
+        buf_cap.saturating_add(tool_bytes)
     }
 
     /// Steps the accumulator with one complete SSE line. When a blank line terminates a buffered

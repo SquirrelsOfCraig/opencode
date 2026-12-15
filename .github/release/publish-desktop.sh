@@ -244,10 +244,10 @@ cmd_publish() {
   if [ -s "$patches_json" ] && [ "$(jq 'length' "$patches_json")" -gt 0 ]; then
     local js verified_json="$work/verified-patches.json"
     js=$(command -v node || command -v bun) || die "node or bun is required to verify delta patches"
-    "$js" -e '
+    cat <<'NODE_EOF' > "$work/verify-deltas.cjs"
       const { createHash } = require("node:crypto"), { spawnSync } = require("node:child_process"), fs = require("node:fs"), zlib = require("node:zlib");
       const die = (m) => { console.error(m); process.exit(1); };
-      const [pjson, pdir, ver, outPath, ...specs] = process.argv.slice(1);
+      const [pjson, pdir, ver, outPath, ...specs] = process.argv.slice(2);
       const zstInfo = {};
       for (const s of specs) {
         const i = s.indexOf("="), k = s.slice(0, i), p = s.slice(i + 1), b = fs.readFileSync(p);
@@ -256,7 +256,7 @@ cmd_publish() {
       const hasZstd = spawnSync("bash", ["-c", "command -v zstd >/dev/null 2>&1"]).status === 0;
       const listTarZst = (p) => {
         if (hasZstd) {
-          const r = spawnSync("bash", ["-c", "set -euo pipefail; zstd -dc \"$1\" | tar -tf -", "_", p], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+          const r = spawnSync("bash", ["-c", "set -euo pipefail; t=$(mktemp); trap 'rm -f \"$t\"' EXIT; zstd -dc \"$1\" > \"$t\"; tar -tf \"$t\"", "_", p], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
           if (r.error || r.status !== 0) die("failed to list " + p + ": " + (r.stderr || r.error));
           return r.stdout;
         }
@@ -336,7 +336,8 @@ cmd_publish() {
         files.push(pp);
       }
       fs.writeFileSync(outPath, JSON.stringify({ map: out, files }));
-    ' "$patches_json" "$in_dir/desktop-deltas" "$OPENCODE_VERSION" "$verified_json" \
+NODE_EOF
+    "$js" "$work/verify-deltas.cjs" "$patches_json" "$in_dir/desktop-deltas" "$OPENCODE_VERSION" "$verified_json" \
       "macos-arm64-zst=$mac_arm64_zst" "macos-x64-zst=$mac_x64_zst" \
       "windows-x64-zst=$win_x64_zst" "windows-arm64-zst=$win_arm64_zst" \
       "linux-x64-zst=$lin_x64_zst" "linux-arm64-zst=$lin_arm64_zst" || die "Delta patch verification failed"
