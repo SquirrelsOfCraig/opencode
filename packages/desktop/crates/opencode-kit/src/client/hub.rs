@@ -368,6 +368,8 @@ impl Sub {
             Incoming::Event { ty: t, .. } => t == ty,
             Incoming::Delta(delta) => delta.event_type() == ty,
             Incoming::StepStreamed(step) => step.event_type() == ty,
+            Incoming::PartLifecycle(lc) => lc.event_type() == ty,
+            Incoming::UsageUpdated(usage) => usage.event_type() == ty,
             Incoming::ToolProgress { .. } => ty == "session.tool.progress",
             Incoming::ToolEvent(ev) => ev.event_type() == ty,
             _ => false,
@@ -526,7 +528,8 @@ impl EventHub {
         let stream = match start_events(&server, idle, &events, &wake) {
             Ok(stream) => Some(stream),
             Err(e) => {
-                eprintln!("opencode-kit: couldn't start opencode-events task: {e}");
+                use std::io::Write as _;
+                writeln!(std::io::stderr(), "opencode-kit: couldn't start opencode-events task: {e}").ok();
                 close_fan(&fan);
                 None
             }
@@ -618,6 +621,17 @@ fn stamp_heard(m: &mut Incoming, heard: u64) {
         }
         Incoming::StepStreamed(step) => {
             step.hub_at_us = Some(heard);
+        }
+        Incoming::PartLifecycle(lc) => {
+            lc.hub_at_us = Some(heard);
+        }
+        Incoming::UsageUpdated(usage) => {
+            usage.hub_at_us = Some(heard);
+        }
+        Incoming::ToolEvent(ev) => {
+            if let Some(inner) = Arc::get_mut(ev) {
+                inner.hub_at_us = Some(heard);
+            }
         }
         Incoming::Event { data, .. } => {
             if let Some(map) = data.as_object_mut() {

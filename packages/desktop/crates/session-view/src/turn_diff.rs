@@ -10,7 +10,6 @@ use opencode_kit::json::lenient::{
 };
 use rune::{El, TextStyle, Tx, col, row, text};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::Value;
 
 use crate::TimelineHost;
 use crate::focus::FocusExt;
@@ -72,44 +71,6 @@ impl TurnDiffFile {
         })
     }
 
-    /// Parses a single `FileDiff.Info` JSON object, taking ownership of `file` and `patch`
-    /// strings without extra clones.
-    pub fn from_value(mut value: Value) -> Self {
-        let Some(map) = value.as_object_mut() else {
-            return Self::empty();
-        };
-        let take_str = |m: &mut serde_json::Map<String, Value>, k: &str| match m.shift_remove(k) {
-            Some(Value::String(s)) => Some(s.into_boxed_str()),
-            _ => None,
-        };
-        let status = map.get("status").and_then(Value::as_str).map(Self::parse_status);
-        let mut flags = 0u8;
-        let additions = match map.get("additions") {
-            Some(v) if v.is_number() => {
-                flags |= FLAG_ADD_NUM;
-                if v.as_u64().is_some() {
-                    flags |= FLAG_ADD_U64;
-                }
-                crate::activity::rules::count(v)
-            }
-            _ => 0,
-        };
-        let deletions = match map.get("deletions") {
-            Some(v) if v.is_number() => {
-                flags |= FLAG_DEL_NUM;
-                if v.as_u64().is_some() {
-                    flags |= FLAG_DEL_U64;
-                }
-                crate::activity::rules::count(v)
-            }
-            _ => 0,
-        };
-        let file = take_str(map, "file");
-        let patch = take_str(map, "patch");
-        let patch_hash = Self::hash_patch(patch.as_deref());
-        Self { file, patch, additions, deletions, patch_hash, status, flags }
-    }
-
     /// Streams `GET /api/session/:id/diff` JSON bytes (`[...]` or `{"data":[...]}`) directly into
     /// compact typed [`TurnDiffFile`] entries without building a `serde_json::Value` DOM or
     /// allocating unused `before`/`after` bodies.
@@ -155,8 +116,8 @@ impl TurnDiffFile {
     }
 }
 
-/// Strictly validating numeric diff-line counter matching `TurnDiffFile::from_value`: records
-/// `(rules::count, is_u64)` for JSON numbers and drains non-numbers into `None`.
+/// Strictly validating numeric diff-line counter: records `(rules::count, is_u64)` for JSON
+/// numbers and drains non-numbers into `None`.
 struct WireDiffCount(Option<(u64, bool)>);
 
 impl<'de> Deserialize<'de> for WireDiffCount {
@@ -409,8 +370,8 @@ pub(crate) fn view_state<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &st
         .child(text(opencode_i18n::plural!("ui.sessionTurn.diffs.changed", count)).font(TITLE.features("'tnum' 1")).color(p.text));
     if adds > 0 || dels > 0 {
         head = head.child(row().key("changes").gap(8.0).center_y()
-            .child(text(format!("+{adds}")).dir(rune::Direction::Ltr).font(COUNT).color(p.success))
-            .child(text(format!("-{dels}")).dir(rune::Direction::Ltr).font(COUNT).color(p.danger)));
+            .child(rune::el::text_fmt(format_args!("+{adds}")).dir(rune::Direction::Ltr).font(COUNT).color(p.success))
+            .child(rune::el::text_fmt(format_args!("-{dels}")).dir(rune::Direction::Ltr).font(COUNT).color(p.danger)));
     }
     if failed {
         head = head.child(text(opencode_i18n::t!("ui.sessionTurn.diffs.failed")).key("turn-diff-error").font(NOTE).color(p.faint).truncate().shrink().min_w(0.0));

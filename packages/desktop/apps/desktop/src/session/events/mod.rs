@@ -9,7 +9,9 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use opencode_kit::client::{Incoming, Request, StreamDelta, StreamStep};
+use opencode_kit::client::{
+    Incoming, Request, StreamDelta, StreamPartLifecycle, StreamStep, StreamUsageUpdated,
+};
 use opencode_kit::model::Transcript;
 use rune::Tx;
 use serde_json::Value;
@@ -20,6 +22,7 @@ mod child_summary;
 mod edits;
 pub mod incoming;
 mod invalidate;
+mod lifecycle;
 mod react;
 pub mod stream;
 mod tool_progress;
@@ -66,6 +69,12 @@ pub struct StreamEvent {
     /// Deferred zero-DOM `session.step.streamed` payload materialized lazily only on windows where
     /// a running/dormant plugin or fixture recorder listens.
     pub raw_step: Option<Box<StreamStep>>,
+    /// Deferred zero-DOM `session.{text,reasoning}.{started,ended}` payload materialized lazily
+    /// only on windows where a running/dormant plugin or fixture recorder listens.
+    pub raw_part_lifecycle: Option<Box<StreamPartLifecycle>>,
+    /// Deferred zero-DOM `session.usage.updated` payload materialized lazily only on windows
+    /// where a running/dormant plugin or fixture recorder listens.
+    pub raw_usage: Option<Box<StreamUsageUpdated>>,
     pub done: Done,
     /// The notification and the sound the event calls for, which one window posts or plays.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -107,6 +116,8 @@ pub struct Done {
     pub inbox_notice: bool,
     /// The delivered item occupied the queue, not a Pending row in the transcript.
     pub queued_delivery: bool,
+    /// Revision immediately after cancelling a queued row, before later events in this batch.
+    pub queue_cancel_rev: Option<u64>,
     /// The timeline row and face a queued delivery mounts (`u-{id}`/`u-{id}/bubble`, or
     /// `ui-{id}`/`ui-{id}/attachments` for files alone), read while the inbox still held the
     /// item so the flight and the tray's room hand off to the row that actually mounts.
@@ -187,6 +198,12 @@ impl App {
         match m {
             Incoming::Delta(delta) => self.apply_delta_shared(delta, keep.delta_data),
             Incoming::StepStreamed(step) => self.apply_step_streamed_shared(step, keep.step_data),
+            Incoming::PartLifecycle(lc) => {
+                self.apply_part_lifecycle_shared(lc, keep.part_lifecycle_data)
+            }
+            Incoming::UsageUpdated(usage) => {
+                self.apply_usage_updated_shared(usage, keep.usage_data)
+            }
             Incoming::ToolProgress {
                 session_id,
                 assistant_message_id,
@@ -222,6 +239,8 @@ impl App {
                     prepared_tool: None,
                     raw_delta: None,
                     raw_step: None,
+                    raw_part_lifecycle: None,
+                    raw_usage: None,
                     done,
                     notice: Cell::default(),
                     sound: Cell::default(),
@@ -291,7 +310,9 @@ impl App {
             };
             let waiting = |i: &opencode_kit::model::Inbox, id: &str| i.waiting_notices().any(|n| n.id == id) || i.compaction.as_deref() == Some(id);
             let delivered = |of: fn(&opencode_kit::model::Inbox, &str) -> bool| ty == "session.inbox.delivered" && in_inbox(&self.inboxes, of);
-            done.queued_delivery = delivered(|i, id| i.queued().any(|item| item.id == id));
+            let queued = |i: &opencode_kit::model::Inbox, id: &str| i.queued().any(|item| item.id == id);
+            done.queued_delivery = delivered(queued);
+            let cancelled = ty == "session.inbox.cancelled" && in_inbox(&self.inboxes, queued);
             if done.queued_delivery && let Some(id) = data["inboxID"].as_str() {
                 let item = self.inboxes.get(sid).and_then(|i| i.items.iter().find(|i| i.id == id));
                 done.queued_face = item.and_then(crate::queue::delivered_ends);
@@ -300,6 +321,9 @@ impl App {
             let compaction_delivery = delivered(|i, id| i.compaction.as_deref() == Some(id));
             let had_waiting = in_inbox(&self.inboxes, waiting);
             done.inbox = self.apply_inbox(ty, data, sid);
+            if cancelled && done.inbox {
+                done.queue_cancel_rev = self.inboxes.get(sid).map(|i| i.revision());
+            }
             done.inbox_notice = done.inbox && (had_waiting || in_inbox(&self.inboxes, waiting));
             self.prune_empty_inbox(sid);
             if done.steer_delivery || done.queued_delivery || compaction_delivery {
