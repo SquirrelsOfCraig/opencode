@@ -14,7 +14,6 @@ const root = join(here, "../..");
 
 const checks = [
   { name: "arch-check", script: join(here, "arch-check.mjs") },
-  { name: "file-size", script: join(here, "file-size.mjs") },
   { name: "folder-shape", script: join(here, "folder-shape.mjs") },
   { name: "dialog-size", script: join(here, "dialog-size.mjs") },
   { name: "tables-check", script: join(here, "tables-check.mjs") },

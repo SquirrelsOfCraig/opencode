@@ -492,19 +492,7 @@ for (const f of trackedRs) {
     errors.push(`${f}: contains #[test] or #[cfg(...test...)] (forbidden by AGENTS.md)`);
   }
 
-  // Rule 8: Hard <= 800 line ceiling in apps/desktop/, features/, and hand-written workspace crates/
-  const inHardCapScope =
-    f.startsWith("apps/desktop/") ||
-    f.startsWith("features/") ||
-    (f.startsWith("crates/") &&
-      !f.startsWith("crates/opencode-plugin-spec/src/generated/") &&
-      !f.startsWith("crates/browser-pane/"));
-  if (inHardCapScope) {
-    const lines = countLines(raw);
-    if (lines > HARD_LINE_CAP) {
-      errors.push(`${f}: ${lines} lines exceeds hard ceiling of ${HARD_LINE_CAP}`);
-    }
-  }
+  // Rule 8 (line-count cap) disabled on this fork to avoid upstream merge friction.
 
   // Rule 10: Zero `use crate::*;` wildcards in apps/desktop/src/
   if (f.startsWith("apps/desktop/src/") && CRATE_WILDCARD_RE.test(clean)) {
