@@ -61,7 +61,8 @@ export const Plugin = {
       .transform((editor) => {
         editor.add({
           name: "send_message",
-          description: "Send a message to another agent (parent, subagent, or peer). Not a channel to the user.",
+          description:
+            "Send a message to another agent (parent, subagent, or peer). Not a channel to the user. Do not use this for your final completion report to your direct parent—your final response is delivered automatically when you finish; use send_message for mid-task updates, peer-to-peer coordination, or follow-ups.",
           input: Input,
           output: Output,
           options: { codemode: false },
