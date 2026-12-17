@@ -53,8 +53,12 @@ export const Plugin = {
     const bus = yield* Bus.Service
 
     const lastResponse = Effect.fnUntraced(function* (sessionID: Session.ID) {
-      const list = yield* sessions.messages({ sessionID, limit: 10 })
-      const lastAssistant = list.findLast((m) => m.type === "assistant")
+      const [lastAssistant] = yield* sessions.messages({
+        sessionID,
+        limit: 1,
+        order: "desc",
+        type: "assistant",
+      })
       return lastAssistant ? SubagentCompletion.text(lastAssistant) : undefined
     })
 
@@ -125,6 +129,15 @@ export const Plugin = {
                         return {
                           output: { sessionID: targetID, status: "timeout" as const },
                           content: `Timed out after ${timeoutMs}ms waiting for ${targetID}. Call wait_agent again or use send_message to check in.`,
+                        }
+                      }
+
+                      // Direct children auto-deliver their full response via <background-result>;
+                      // avoid duplicating a potentially large payload in the parent's context.
+                      if (current.parentID === callerID) {
+                        return {
+                          output: { sessionID: targetID, status: "idle" as const },
+                          content: `Subagent ${targetID} completed. Its full response is delivered in the background result.`,
                         }
                       }
 
