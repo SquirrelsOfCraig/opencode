@@ -25,6 +25,11 @@ pub(super) fn parse_fork_source(v: &Value) -> OptParentId {
     intern_parent_opt(v["sessionID"].as_str().filter(|s| !s.is_empty()))
 }
 
+/// Reads a session's optional `metadata.maxContextTokens` cap when present as a positive integer.
+pub fn parse_max_context_tokens(metadata: &Value) -> Option<u64> {
+    metadata["maxContextTokens"].as_u64().filter(|&n| n > 0)
+}
+
 pub fn parse_session(p: &Value) -> SessionInfo {
     let (outcome, custom_outcome) = SessionOutcome::parse(p["outcome"].as_str());
     let revert = p["revert"]["messageID"].as_str().map(Box::<str>::from);
@@ -48,6 +53,7 @@ pub fn parse_session(p: &Value) -> SessionInfo {
         browser: BrowserGrant::of(&p["permissions"]),
     };
     info.set_workspace_id(p["location"]["workspaceID"].as_str().map(Box::from));
+    info.set_max_context_tokens(parse_max_context_tokens(&p["metadata"]));
     info
 }
 

@@ -616,6 +616,9 @@ fn session_json(x: &SessionInfo) -> Value {
     if let Some(src) = x.fork_source() {
         v["fork"] = json!({ "sessionID": src });
     }
+    if let Some(max) = x.max_context_tokens() {
+        v["metadata"] = json!({ "maxContextTokens": max });
+    }
     v
 }
 

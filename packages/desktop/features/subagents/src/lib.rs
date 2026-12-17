@@ -157,7 +157,8 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn subagent_model(&self, _id: &str) -> Option<SubagentModel> {
         None
     }
-    /// Context window limit for subagent `id`'s model, when known from the catalog.
+    /// Effective context window limit for session `id`: `min(model_limit, metadata.maxContextTokens)`
+    /// when both are known, or whichever bound is known.
     fn subagent_context_limit(&self, _id: &str) -> Option<u64> {
         None
     }

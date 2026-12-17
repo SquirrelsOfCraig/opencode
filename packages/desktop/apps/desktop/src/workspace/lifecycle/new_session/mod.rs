@@ -411,6 +411,9 @@ impl App {
                     if info.model.is_none() && old.model.is_some() {
                         info.model.clone_from(&old.model);
                     }
+                    if info.max_context_tokens().is_none() && old.max_context_tokens().is_some() {
+                        info.set_max_context_tokens(old.max_context_tokens());
+                    }
                 }
                 Some(crate::incoming::reply(self, Incoming::Info(info), tx))
             }

@@ -2,8 +2,8 @@
 //! reads, and single-session `/api/session/:id` responses.
 //!
 //! Avoids building intermediate `serde_json::Value` (`IndexMap`) DOMs for 500-session lists and
-//! single-session lookups: unread fields (including `"metadata"`) drain via `IgnoredAny` with zero
-//! heap allocations, and scalar fields decode directly into interned/packed `SessionInfo` slots.
+//! single-session lookups: unread fields (including unread `"metadata"` keys) drain via `IgnoredAny`
+//! with zero heap allocations, and scalar fields decode directly into interned/packed `SessionInfo` slots.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -167,6 +167,21 @@ seq_visitor!('de, WirePermissions, WirePermissions(BrowserGrant::Free), |seq| {
 });
 
 #[derive(Default)]
+struct WireMetadata(Option<u64>);
+
+map_visitor!('de, WireMetadata, WireMetadata(None), |map| {
+    let mut max_context_tokens = None;
+    while let Some(k) = map.next_key::<KeyStr<'de>>()? {
+        if &*k == "maxContextTokens" {
+            max_context_tokens = map.next_value::<Atom<'de>>()?.as_u64().filter(|&n| n > 0);
+        } else {
+            map.next_value::<IgnoredAny>()?;
+        }
+    }
+    Ok(WireMetadata(max_context_tokens))
+});
+
+#[derive(Default)]
 struct WireCursor(Option<String>);
 
 map_visitor!('de, WireCursor, WireCursor(None), |map| {
@@ -195,6 +210,7 @@ struct SessionFields {
     custom_outcome: Option<Box<str>>,
     revert: Option<Box<str>>,
     fork_source: OptParentId,
+    max_context_tokens: Option<u64>,
     browser: BrowserGrant,
 }
 
@@ -214,6 +230,7 @@ impl Default for SessionFields {
             custom_outcome: None,
             revert: None,
             fork_source: OptParentId::NONE,
+            max_context_tokens: None,
             browser: BrowserGrant::Free,
         }
     }
@@ -270,7 +287,7 @@ impl SessionFields {
                 self.fork_source = super::parse_fork_source(&map.next_value::<serde_json::Value>()?);
             }
             "metadata" => {
-                map.next_value::<IgnoredAny>()?;
+                self.max_context_tokens = map.next_value::<WireMetadata>()?.0;
             }
             "permissions" => {
                 self.browser = map.next_value::<WirePermissions>()?.0;
@@ -302,6 +319,7 @@ impl SessionFields {
             browser: self.browser,
         };
         info.set_workspace_id(self.location.1);
+        info.set_max_context_tokens(self.max_context_tokens);
         info
     }
 }

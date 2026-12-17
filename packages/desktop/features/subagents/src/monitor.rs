@@ -394,6 +394,10 @@ fn build_card<H: SubagentsHost + 'static>(
     let (badge_label, badge_color) = status_badge(host, p, entry, preview.as_ref());
     let ctx_label = subagent_ctx_label(host, entry.info, transcript);
     let elapsed_label = format_elapsed(entry, clock_ms);
+    let effort_label = host
+        .subagent_model(id)
+        .and_then(|m| m.variant)
+        .map(|v| opencode_kit::model::capitalize(&v));
     let agent_name = if entry.is_main {
         Some("Main".to_owned())
     } else {
@@ -447,6 +451,7 @@ fn build_card<H: SubagentsHost + 'static>(
         .center_y()
         .child(status_pill)
         .children(agent_name.map(|name| session_view::popover::badge(p, &name).key("agent")))
+        .children(effort_label.map(|eff| session_view::popover::badge(p, &eff).key("effort")))
         .child(el().grow(1.0).shrink().min_w(0.0))
         .child(meta_row);
 

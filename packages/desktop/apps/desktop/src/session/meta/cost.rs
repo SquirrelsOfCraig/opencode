@@ -444,6 +444,7 @@ pub(crate) fn session_info_eq(a: &SessionInfo, b: &SessionInfo) -> bool {
         && a.outcome_str() == b.outcome_str()
         && a.revert() == b.revert()
         && a.fork_source() == b.fork_source()
+        && a.max_context_tokens() == b.max_context_tokens()
         && a.archived() == b.archived()
         && *browser == b.browser
 }

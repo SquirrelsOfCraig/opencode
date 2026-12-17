@@ -181,6 +181,17 @@ fn is_shutdown_interrupt(ty: &str, data: &Value) -> bool {
 
 fn event_ms(data: &Value, fallback: i64) -> i64 { data["eventCreated"].as_i64().unwrap_or(fallback) }
 
+fn event_metadata<'a>(ty: &str, data: &'a Value) -> Option<&'a Value> {
+    match ty {
+        "session.metadata.updated" => data.get("metadata").filter(|m| m.is_object()),
+        "session.created" | "session.updated" => data
+            .get("metadata")
+            .filter(|m| m.is_object())
+            .or_else(|| data["info"].get("metadata").filter(|m| m.is_object())),
+        _ => None,
+    }
+}
+
 fn reply_request_id<'a>(ty: &str, data: &'a Value) -> &'a str {
     (if ty == "permission.replied" { &data["requestID"] } else { &data["id"] }).as_str().unwrap_or("")
 }
@@ -332,7 +343,10 @@ impl App {
         }
         if ty.starts_with("session.revert.") && !sid.is_empty() { (done.revert, done.reread_inbox) = self.apply_revert(ty, data, sid); }
         done.selected = self.apply_selected(ty, data, sid);
-        done.info = done.selected.as_ref().is_some_and(|s| s.has_durable) | self.apply_created(ty, data, sid, now) | self.apply_archive(ty, data, sid);
+        done.info = done.selected.as_ref().is_some_and(|s| s.has_durable)
+            | self.apply_created(ty, data, sid, now)
+            | self.apply_metadata_updated(ty, data, sid)
+            | self.apply_archive(ty, data, sid);
         if ty == "session.deleted" && !sid.is_empty() {
             let (removed, deleted, deleted_parent) = self.apply_deleted(sid);
             (done.info, done.deleted, done.deleted_parent) = (done.info | removed, deleted, deleted_parent);
@@ -594,17 +608,37 @@ impl App {
     /// authoritative `SessionInfo` (`packages/client/src/solid/data.ts:901-905` calls `session.sync`).
     fn apply_created(&mut self, ty: &str, data: &Value, sid: &str, now: i64) -> bool {
         if ty != "session.created" || sid.is_empty() { return false; }
-        let Some(parent) = data["parentID"].as_str().filter(|p| !p.is_empty()) else { return false };
+        let max_ctx = event_metadata(ty, data).and_then(opencode_kit::model::parse_max_context_tokens);
+        let Some(parent) = data["parentID"].as_str().filter(|p| !p.is_empty()) else {
+            if max_ctx.is_some()
+                && let Some(idx) = self.session_index(sid)
+                && rune::Tracked::untracked(&self.sessions)[idx].max_context_tokens() != max_ctx
+            {
+                self.write_session_meta_at(idx, |s| s.set_max_context_tokens(max_ctx));
+                return true;
+            }
+            return false;
+        };
         crate::shell::navigation::subagents::note(self, parent, true);
         if let Some(idx) = self.session_index(sid) {
-            if rune::Tracked::untracked(&self.sessions)[idx].parent.is_none() {
+            let cur = &rune::Tracked::untracked(&self.sessions)[idx];
+            let needs_parent = cur.parent.is_none();
+            let needs_max = max_ctx.is_some() && cur.max_context_tokens() != max_ctx;
+            if needs_parent {
                 self.sessions[idx].parent = opencode_kit::model::intern_parent(parent);
+                if needs_max {
+                    self.sessions[idx].set_max_context_tokens(max_ctx);
+                }
+                return true;
+            }
+            if needs_max {
+                self.write_session_meta_at(idx, |s| s.set_max_context_tokens(max_ctx));
                 return true;
             }
             return false;
         }
         let created = event_ms(data, now);
-        self.sessions.push(opencode_kit::model::SessionInfo {
+        let mut info = opencode_kit::model::SessionInfo {
             id: opencode_kit::model::SharedStr::new(sid),
             parent: opencode_kit::model::intern_parent(parent),
             project: opencode_kit::model::intern_project(data["projectID"].as_str().unwrap_or("")),
@@ -616,8 +650,33 @@ impl App {
             created,
             browser: opencode_kit::model::BrowserGrant::of(&data["permissions"]),
             ..Default::default()
-        });
+        };
+        info.set_max_context_tokens(max_ctx);
+        self.sessions.push(info);
         self.fetch_info(sid);
+        true
+    }
+
+    /// Updates `max_context_tokens` when `session.metadata.updated` or `session.updated` delivers metadata.
+    fn apply_metadata_updated(&mut self, ty: &str, data: &Value, sid: &str) -> bool {
+        let Some(meta) = event_metadata(ty, data) else { return false };
+        if ty == "session.created" {
+            return false;
+        }
+        let target = if sid.is_empty() && ty == "session.updated" {
+            data["info"]["id"].as_str().unwrap_or("")
+        } else {
+            sid
+        };
+        if target.is_empty() {
+            return false;
+        }
+        let Some(idx) = self.session_index(target) else { return false };
+        let next = opencode_kit::model::parse_max_context_tokens(meta);
+        if rune::Tracked::untracked(&self.sessions)[idx].max_context_tokens() == next {
+            return false;
+        }
+        self.write_session_meta_at(idx, |s| s.set_max_context_tokens(next));
         true
     }
 

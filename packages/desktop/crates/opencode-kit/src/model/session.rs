@@ -1,5 +1,6 @@
 //! Packed [`SessionInfo`] metadata rows and boxed cold/rare sidecar structs.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -40,7 +41,7 @@ impl SessionOutcome {
     }
 }
 
-/// Staged revert, workspace, fork source, and non-standard outcome strings boxed out of [`SessionCold`] (`8 B` when `None`).
+/// Staged revert, workspace, fork source, context-budget cap, and non-standard outcome strings boxed out of [`SessionCold`] (`8 B` when `None`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SessionRare {
     /// The message a staged revert rewinds to (`revert.messageID`): it and everything after it is hidden.
@@ -51,18 +52,30 @@ pub struct SessionRare {
     pub fork_source: OptParentId,
     /// Remote placement, even when the server itself runs locally.
     pub workspace_id: Option<Box<str>>,
+    /// Optional per-session context window budget (`metadata.maxContextTokens`).
+    pub max_context_tokens: Option<NonZeroU64>,
 }
 
 impl SessionRare {
     pub const fn is_empty(&self) -> bool {
-        self.revert.is_none() && self.custom_outcome.is_none() && self.fork_source.is_none() && self.workspace_id.is_none()
+        self.revert.is_none()
+            && self.custom_outcome.is_none()
+            && self.fork_source.is_none()
+            && self.workspace_id.is_none()
+            && self.max_context_tokens.is_none()
     }
 
     pub fn pack(revert: Option<Box<str>>, custom_outcome: Option<Box<str>>, fork_source: OptParentId) -> Option<Box<Self>> {
         if revert.is_none() && custom_outcome.is_none() && fork_source.is_none() {
             None
         } else {
-            Some(Box::new(Self { revert, custom_outcome, fork_source, workspace_id: None }))
+            Some(Box::new(Self {
+                revert,
+                custom_outcome,
+                fork_source,
+                workspace_id: None,
+                max_context_tokens: None,
+            }))
         }
     }
 }
@@ -150,18 +163,19 @@ impl Clone for SessionInfo {
 // + 20 B align-1 pack (`3 * 6 B` OptTimestamp + `outcome` + `browser`) = 140 B -> 144 B inline
 // with 0 B heap for `<= 30 B` session IDs (vs 136 B inline + 48–64 B heap `Arc<str>` previously;
 // 6 B `OptTimestamp` avoids growing inline size to 152 B).
-// `SessionRare` is heap-allocated only on sessions with `revert`, `custom_outcome`, `workspace_id`, or `fork_source`
-// (+8 B per forked session via interned `OptParentId`; 0 B on ordinary and archived sessions).
+// `SessionRare` is heap-allocated only on sessions with `revert`, `custom_outcome`, `workspace_id`,
+// `fork_source`, or `max_context_tokens` (+8 B per forked session via interned `OptParentId`; 0 B on
+// ordinary and archived sessions).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<SessionRare>() == 56);
+    assert!(size_of::<SessionRare>() == 64);
     assert!(size_of::<SessionCold>() == 16);
     assert!(size_of::<SessionInfo>() == 144);
 };
 
 #[cfg(target_pointer_width = "32")]
 const _: () = {
-    assert!(size_of::<SessionRare>() == 28);
+    assert!(size_of::<SessionRare>() <= 40);
     assert!(size_of::<SessionCold>() == 12);
     assert!(size_of::<SessionInfo>() <= 112);
 };
@@ -270,10 +284,10 @@ impl SessionInfo {
         }
     }
 
-    fn update_rare(
+    fn update_rare<T>(
         &mut self,
-        value: Option<Box<str>>,
-        slot: impl FnOnce(&mut SessionRare) -> &mut Option<Box<str>>,
+        value: Option<T>,
+        slot: impl FnOnce(&mut SessionRare) -> &mut Option<T>,
     ) {
         if let Some(v) = value {
             let cold = self.cold.get_or_insert_with(Default::default);
@@ -303,6 +317,15 @@ impl SessionInfo {
 
     pub fn set_workspace_id(&mut self, id: Option<Box<str>>) {
         self.update_rare(id, |r| &mut r.workspace_id);
+    }
+
+    #[inline]
+    pub fn max_context_tokens(&self) -> Option<u64> {
+        self.cold()?.rare.as_ref()?.max_context_tokens.map(NonZeroU64::get)
+    }
+
+    pub fn set_max_context_tokens(&mut self, value: Option<u64>) {
+        self.update_rare(value.and_then(NonZeroU64::new), |r| &mut r.max_context_tokens);
     }
 
     pub fn set_revert(&mut self, value: Option<String>) {

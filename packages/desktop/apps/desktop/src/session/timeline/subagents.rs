@@ -276,9 +276,17 @@ impl SubagentsHost for App {
     }
 
     fn subagent_context_limit(&self, id: &str) -> Option<u64> {
-        let m = session_view::TimelineHost::subagent_model_ref(self, id)?;
-        let key = format!("{}:{}", m.provider, m.id);
-        self.composer_ext.pickers.catalog.limits.get(&key).map(|&l| l as u64).filter(|&l| l > 0)
+        let agent_limit = self.session(id).and_then(SessionInfo::max_context_tokens);
+        let model_limit = session_view::TimelineHost::subagent_model_ref(self, id).and_then(|m| {
+            let key = format!("{}:{}", m.provider, m.id);
+            self.composer_ext.pickers.catalog.limits.get(&key).copied().filter(|&l| l > 0)
+        });
+        match (agent_limit, model_limit) {
+            (Some(a), Some(m)) => Some(a.min(m)),
+            (Some(a), None) => Some(a),
+            (None, Some(m)) => Some(m),
+            (None, None) => None,
+        }
     }
 
     fn subagent_waiting(&self, id: &str) -> bool {
