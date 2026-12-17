@@ -32,7 +32,7 @@ import { SessionStopTree } from "../../session/stop-tree.js"
 import { toSessionError } from "../../session/to-session-error.js"
 import { Skill } from "../../skill.js"
 import { CodeModeWorker } from "./codemode-worker.js"
-import { resolveModelRef } from "./subagent.js"
+import { applyEffort, resolveModelRef } from "./subagent.js"
 import skillContent from "./codemode-agents.md" with { type: "text" }
 
 /** The tool an agent() child with a schema returns its result through. Only those children see it. */
@@ -373,6 +373,7 @@ export const Plugin = {
       input: {
         readonly agent?: string
         readonly model?: string
+        readonly effort?: string
       },
       execution: Execution,
     ) =>
@@ -392,8 +393,9 @@ export const Plugin = {
           save: [info.id],
           ...Permission.invocation(execution),
         })
-        const model =
+        const baseModel =
           input.model === undefined ? (info.model ?? parent.model) : yield* resolveModelRef(models, input.model)
+        const model = yield* applyEffort(models, baseModel, input.effort)
         return { parent, info, model }
       })
 
@@ -426,7 +428,11 @@ export const Plugin = {
         title: input.label ?? title(input.prompt),
         agent: info.id,
         model,
-        metadata: { ...(parent.metadata ?? {}), [CodeModeAgents.METADATA_KEY]: marker },
+        metadata: {
+          ...(parent.metadata ?? {}),
+          ...(input.maxContextTokens === undefined ? {} : { maxContextTokens: input.maxContextTokens }),
+          [CodeModeAgents.METADATA_KEY]: marker,
+        },
         // Deny-by-default subagents such as `explore` strip tools outside their allowlist; let them return their
         // structured answer.
         permissions: [
@@ -639,7 +645,11 @@ export const Plugin = {
             agent: info.id,
             model,
             // Stored permanently on the child so schema validation, read-only guards, and restart cleanup never lose it.
-            metadata: { ...(parent.metadata ?? {}), [CodeModeAgents.METADATA_KEY]: markerFor(undefined) },
+            metadata: {
+              ...(parent.metadata ?? {}),
+              ...(input.maxContextTokens === undefined ? {} : { maxContextTokens: input.maxContextTokens }),
+              [CodeModeAgents.METADATA_KEY]: markerFor(undefined),
+            },
             // Deny-by-default subagents such as `explore` strip tools outside their allowlist; let workers return
             // structured answers on any ask() turn.
             permissions: [...(parent.permissions ?? []), { action: OUTPUT_TOOL, resource: "*", effect: "allow" }],

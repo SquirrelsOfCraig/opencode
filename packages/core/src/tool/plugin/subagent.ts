@@ -10,6 +10,7 @@ import { Job } from "../../job.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
+import { SessionContextLimit } from "../../session/context-limit.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { SubagentJob } from "../../session/subagent-job.js"
@@ -43,6 +44,15 @@ export const Input = Schema.Struct({
   model: Schema.optionalKey(Schema.String).annotate({
     description:
       'NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID: look the model up with the models tool, filtering to your own provider first.',
+  }),
+  effort: Schema.optionalKey(Schema.String).annotate({
+    description:
+      'Optional thinking/reasoning effort level (model variant) for this subagent, such as "none", "minimal", "low", "medium", "high", "xhigh", or "max". Omit to inherit the parent or agent default.',
+  }),
+  maxContextTokens: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(SessionContextLimit.MIN_CONTEXT_TOKENS)),
+  ).annotate({
+    description: `Optional maximum context window budget in tokens for this subagent (minimum ${SessionContextLimit.MIN_CONTEXT_TOKENS}). The subagent auto-compacts to stay within this limit.`,
   }),
   sessionID: Schema.optionalKey(SessionSchema.ID).annotate({
     description: "Send a follow-up to an existing subagent, running or finished. Omit to start a new one.",
@@ -135,15 +145,34 @@ export const Plugin = {
                 return yield* new ToolFailure({
                   message: `Session ${existing.id} is not a child of the current session`,
                 })
+              // A subagent is an independent conversation; don't implicitly inherit persistent reasoning.
+              const inherited =
+                parent.model?.providerID === "openai" && parent.model.variant === "persistent"
+                  ? Model.Ref.make({ id: parent.model.id, providerID: parent.model.providerID })
+                  : parent.model
               const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
               // Continuing with a different agent switches the child, mirroring create semantics
               // where an explicit model wins over the agent's configured model, which wins over the inherited one.
               if (existing !== undefined) {
                 const switched = existing.agent !== agent.id
-                const model = override ?? (switched ? agent.model : undefined)
+                const base =
+                  override ??
+                  (switched
+                    ? agent.model
+                    : input.effort !== undefined
+                      ? (existing.model ?? agent.model ?? inherited)
+                      : undefined)
+                const model =
+                  input.effort !== undefined ? yield* applyEffort(models, base, input.effort) : base
                 yield* Effect.all([
                   switched ? sessions.switchAgent({ sessionID: existing.id, agent: agent.id }) : Effect.void,
                   model === undefined ? Effect.void : sessions.switchModel({ sessionID: existing.id, model }),
+                  input.maxContextTokens === undefined
+                    ? Effect.void
+                    : sessions.setMetadata({
+                        sessionID: existing.id,
+                        metadata: { ...(existing.metadata ?? {}), maxContextTokens: input.maxContextTokens },
+                      }),
                 ]).pipe(
                   Effect.mapError(
                     (error) => new ToolFailure({ message: `Failed to switch subagent session: ${existing.id}`, error }),
@@ -151,12 +180,7 @@ export const Plugin = {
                 )
               }
 
-              // A subagent is an independent conversation; don't implicitly inherit persistent reasoning.
-              const inherited =
-                parent.model?.providerID === "openai" && parent.model.variant === "persistent"
-                  ? Model.Ref.make({ id: parent.model.id, providerID: parent.model.providerID })
-                  : parent.model
-              const model = override ?? agent.model ?? inherited
+              const model = yield* applyEffort(models, override ?? agent.model ?? inherited, input.effort)
               const child =
                 existing ??
                 (yield* sessions
@@ -165,6 +189,9 @@ export const Plugin = {
                     title: input.description,
                     agent: agent.id,
                     model,
+                    ...(input.maxContextTokens === undefined
+                      ? {}
+                      : { metadata: { ...(parent.metadata ?? {}), maxContextTokens: input.maxContextTokens } }),
                   })
                   .pipe(
                     Effect.mapError(
@@ -224,10 +251,11 @@ export const Plugin = {
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.sync(() => {
         if (event.tool !== name || !Predicate.isObject(event.input)) return
-        if (event.input.model !== "" && event.input.sessionID !== "") return
+        if (event.input.model !== "" && event.input.sessionID !== "" && event.input.effort !== "") return
         const input = { ...event.input }
         if (input.model === "") delete input.model
         if (input.sessionID === "") delete input.sessionID
+        if (input.effort === "") delete input.effort
         event.input = input
       }),
     )
@@ -271,4 +299,27 @@ export const resolveModelRef = Effect.fn("SubagentTool.resolveModel")(function* 
   return yield* Model.resolveRef(models, input).pipe(
     Effect.mapError((error) => new ToolFailure({ message: error.reason })),
   )
+})
+
+/** Applies an optional effort/variant override to a resolved model ref, validating against the catalog when available. */
+export const applyEffort = Effect.fn("SubagentTool.applyEffort")(function* (
+  models: Model.Interface,
+  base: Model.Ref | undefined,
+  effort: string | undefined,
+) {
+  if (effort === undefined || base === undefined) return base
+  const info = yield* models.get(base.providerID, base.id)
+  if (info !== undefined && !info.variants.some((variant) => variant.id === effort)) {
+    return yield* new ToolFailure({
+      message:
+        info.variants.length === 0
+          ? `Model "${base.providerID}/${base.id}" has no effort variants. Omit effort.`
+          : `Effort "${effort}" is not available for "${base.providerID}/${base.id}". Available: ${info.variants.map((variant) => variant.id).join(", ")}.`,
+    })
+  }
+  return Model.Ref.make({
+    providerID: base.providerID,
+    id: base.id,
+    variant: Model.VariantID.make(effort),
+  })
 })

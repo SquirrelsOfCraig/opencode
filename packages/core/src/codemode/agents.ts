@@ -17,6 +17,7 @@ import {
   Scope,
 } from "effect"
 import { Instructions } from "../instructions/index.js"
+import { SessionContextLimit } from "../session/context-limit.js"
 import { CodeModeExecution } from "./execution.js"
 
 /** Key stored in a child session's metadata when started by Code Mode's `agent()` or `agent.start()`. */
@@ -131,6 +132,8 @@ export interface AgentInput {
   readonly prompt: string
   readonly agent?: string
   readonly model?: string
+  readonly effort?: string
+  readonly maxContextTokens?: number
   readonly label?: string
   readonly output?: Output
   /** Extra attempts after a failure that is not a usage or rate limit. */
@@ -151,6 +154,8 @@ export type TurnGate = <A>(effect: Effect.Effect<A, CallError>, retries?: number
 export interface StartInput {
   readonly agent?: string
   readonly model?: string
+  readonly effort?: string
+  readonly maxContextTokens?: number
   readonly label?: string
   readonly gate: TurnGate
   readonly onStart?: (worker: Worker) => Effect.Effect<void>
@@ -332,6 +337,10 @@ export const extension = Extension.make({
                         {
                           ...(parsed?.agent === undefined ? {} : { agent: parsed.agent }),
                           ...(parsed?.model === undefined ? {} : { model: parsed.model }),
+                          ...(parsed?.effort === undefined ? {} : { effort: parsed.effort }),
+                          ...(parsed?.maxContextTokens === undefined
+                            ? {}
+                            : { maxContextTokens: parsed.maxContextTokens }),
                           ...(parsed?.label === undefined ? {} : { label: parsed.label }),
                           gate: (effect, retries = 0) => gateCall(run, "agent", retries, effect),
                           ...(register === undefined ? {} : { onStart: register }),
@@ -550,10 +559,13 @@ const makeHandle = (run: RunState, worker: Worker) => ({
 })
 
 const Retries = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }))
+const MaxContextTokens = Schema.Int.check(Schema.isGreaterThanOrEqualTo(SessionContextLimit.MIN_CONTEXT_TOKENS))
 
 const StartOptions = Schema.Struct({
   agent: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String),
+  effort: Schema.optional(Schema.String),
+  maxContextTokens: Schema.optional(MaxContextTokens),
   label: Schema.optional(Schema.String),
 })
 
@@ -615,6 +627,8 @@ const parseAgent = (args: ReadonlyArray<unknown>) =>
       prompt: input.prompt,
       ...(input.options?.agent === undefined ? {} : { agent: input.options.agent }),
       ...(input.options?.model === undefined ? {} : { model: input.options.model }),
+      ...(input.options?.effort === undefined ? {} : { effort: input.options.effort }),
+      ...(input.options?.maxContextTokens === undefined ? {} : { maxContextTokens: input.options.maxContextTokens }),
       ...(input.options?.label === undefined ? {} : { label: input.options.label }),
       ...(output === undefined ? {} : { output }),
       retries: input.options?.retries ?? 0,

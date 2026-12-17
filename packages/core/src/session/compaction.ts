@@ -41,6 +41,7 @@ import { SessionBackground } from "./background.js"
 import { SessionCompactionBackground } from "./compaction-background.js"
 import { SessionCompactionSubagents } from "./compaction-subagents.js"
 import type { SessionContext } from "./context.js"
+import { SessionContextLimit } from "./context-limit.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
 import type { SessionMessage } from "./message.js"
@@ -327,11 +328,12 @@ export const layer = Layer.effect(
             })
             .pipe(Effect.orElseSucceed(() => undefined)))) ??
         context.model
-      const ceiling = calculateCeiling(model.limit, buffer)
+      const limit = effectiveLimit(model.limit, context.session.metadata)
+      const ceiling = calculateCeiling(limit, buffer)
       // An unknown window never triggers auto compaction, but the compaction request still needs a size to aim for.
       const cap = Number.isFinite(ceiling)
         ? ceiling
-        : calculateCeiling({ ...model.limit, context: UNKNOWN_WINDOW }, buffer)
+        : calculateCeiling(effectiveLimit({ ...model.limit, context: UNKNOWN_WINDOW }, context.session.metadata), buffer)
       return { context: model === context.model ? context : { ...context, model }, cap }
     })
 
@@ -388,7 +390,11 @@ export const layer = Layer.effect(
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
       if (
         trigger.reason === "auto" &&
-        !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
+        !due(
+          context,
+          calculateCeiling(effectiveLimit(context.model.limit, context.session.metadata), settings.buffer),
+          trigger.estimate,
+        )
       )
         return { status: "skipped" }
       const held = precomputed.get(context.session.id)
@@ -400,6 +406,10 @@ export const layer = Layer.effect(
         trigger.reason === "overflow"
           ? Math.min(model.cap, Math.floor(total(trigger.estimate ?? estimatePrompt(context)) * SHRINK_STEPS[0]))
           : model.cap
+      const keep =
+        sessionMaxContextTokens(context.session.metadata) !== undefined
+          ? Math.min(settings.keep, tailLimit(budget))
+          : settings.keep
 
       const selected = model.context === context ? trigger : { ...trigger, context: model.context }
       // The runner opened the manual compaction's message when it delivered the `/compact` item. An automatic one
@@ -410,8 +420,8 @@ export const layer = Layer.effect(
       const compaction = swapped
         ? Effect.succeed(swapped)
         : native
-          ? compactNatively(selected, budget, settings.keep)
-          : summarize(selected, budget, settings.keep)
+          ? compactNatively(selected, budget, keep)
+          : summarize(selected, budget, keep)
       return yield* compaction.pipe(
         Effect.matchEffect({
           // A window replays only on the model it is stamped with. One a hook supplied for a summary was not written by
@@ -442,7 +452,7 @@ export const layer = Layer.effect(
       if (context.model.compaction?.type === "native") return
       // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
       // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
-      const ceiling = calculateCeiling(context.model.limit, settings.buffer)
+      const ceiling = calculateCeiling(effectiveLimit(context.model.limit, context.session.metadata), settings.buffer)
       const estimate = options?.estimate ?? estimatePrompt(context)
       const first = context.messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
       const cycleStart = first?.type === "assistant" && first.tokens ? promptTokens(first.tokens) : 0
@@ -528,8 +538,12 @@ export const layer = Layer.effect(
       if ((yield* Clock.currentTimeMillis) > expires - CACHE_MARGIN) return
 
       const model = yield* selectModel(context, settings.buffer, false)
+      const keep =
+        sessionMaxContextTokens(context.session.metadata) !== undefined
+          ? Math.min(settings.keep, tailLimit(model.cap))
+          : settings.keep
       const usage: SessionUsage.Recorded[] = []
-      const fiber = yield* summarize({ reason: "auto", context: model.context }, model.cap, settings.keep, {
+      const fiber = yield* summarize({ reason: "auto", context: model.context }, model.cap, keep, {
         messages: context.messages.slice(0, anchorIndex),
         idle,
         usage: (recorded) => usage.push(recorded),
@@ -796,7 +810,7 @@ export const layer = Layer.effect(
       const context = trigger.context
       if (prepared.event.result) return yield* fromHook(context, prepared.event.result, background)
 
-      const policy = yield* SessionRunnerRetry.policy(context.session.id)
+      const policy = yield* SessionRunnerRetry.policy(context.session.id, context.model.retry)
       let rejections = 0
       let rejected: number | undefined
       let asText = shrink.text ?? false
@@ -1372,6 +1386,15 @@ export const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"],
  */
 const summaryRoom = (limit: SessionContext.Loaded["model"]["limit"], output = RESERVE_MIN) =>
   Math.max(0, inputWindow(limit) - Math.min(RESERVE_MIN, output))
+
+/** Minimum allowed per-session context token budget when `metadata.maxContextTokens` is configured. */
+export const MIN_CONTEXT_TOKENS = SessionContextLimit.MIN_CONTEXT_TOKENS
+
+/** Reads a session's optional `metadata.maxContextTokens` cap, clamped to at least `MIN_CONTEXT_TOKENS`. */
+export const sessionMaxContextTokens = SessionContextLimit.sessionMaxContextTokens
+
+/** Clamps a model's context/input window to the session's `metadata.maxContextTokens` budget when present. */
+export const effectiveLimit = SessionContextLimit.effectiveLimit
 
 /**
  * The largest prompt the model takes, or 0 when unknown. Unknown limits are reported as 0, and an unknown input limit

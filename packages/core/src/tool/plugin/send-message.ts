@@ -13,6 +13,13 @@ const originKey = "agentMessageOrigin"
 const Origin = Schema.Struct({ [originKey]: Schema.Struct({ sessionID: Session.ID }) })
 const NonEmpty = Schema.String.check(Schema.isMinLength(1))
 
+const formatSender = (from: Session.Info) => {
+  const details = [from.title, from.agent ? `agent: ${from.agent}` : undefined]
+    .filter((value): value is string => value !== undefined && value.length > 0)
+    .join(", ")
+  return details ? `${from.id} (${details})` : from.id
+}
+
 export const Input = Schema.Struct({
   recipient: Session.ID.annotate({
     description: "Session ID of the agent to message (parent, subagent, or peer).",
@@ -69,11 +76,17 @@ export const Plugin = {
               const target = yield* sessions.get(input.recipient)
               if (target.id === from.id)
                 return yield* new ToolFailure({ message: "Cannot send a message to yourself." })
-              yield* sessions.prompt({
+              yield* sessions.synthetic({
                 sessionID: target.id,
-                text: input.message,
+                text: `[Message from agent ${formatSender(from)}]\n${input.message}`,
+                description: `Message from ${from.title ?? from.id}`,
                 delivery: "steer",
-                metadata: { [originKey]: { sessionID: from.id } },
+                metadata: {
+                  source: "agent-message",
+                  fromSessionID: from.id,
+                  ...(from.title === undefined ? {} : { fromTitle: from.title }),
+                  ...(from.agent === undefined ? {} : { fromAgent: from.agent }),
+                },
               })
               return {
                 output: { delivered: true, recipient: target.id },

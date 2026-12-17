@@ -33,6 +33,7 @@ import {
   routeSystemUpdate,
 } from "./context-usage-classify.js"
 import { SessionContext } from "./context.js"
+import { SessionCwdStore } from "./cwd-store.js"
 import { SessionErrors } from "./error.js"
 import { SessionHistory } from "./history.js"
 import { SessionMessage } from "./message.js"
@@ -787,18 +788,22 @@ function attributeEpoch(items: readonly EpochItem[], prompt: ResolvedPrompt, top
   }
 }
 
-const resolveWindowLimits = Effect.fnUntraced(function* (modelRef: Model.Ref | undefined) {
+const resolveWindowLimits = Effect.fnUntraced(function* (
+  modelRef: Model.Ref | undefined,
+  metadata?: SessionSchema.Metadata,
+) {
   const models = modelRef ? Option.getOrUndefined(yield* Effect.serviceOption(Model.Service)) : undefined
   const info = modelRef && models ? yield* models.get(modelRef.providerID, modelRef.id) : undefined
-  const limit = info ? nonNeg(SessionCompaction.inputWindow(info.limit)) : 0
-  if (!info || limit <= 0) return { limit: 0 }
+  const effective = info ? SessionCompaction.effectiveLimit(info.limit, metadata) : undefined
+  const limit = effective ? nonNeg(SessionCompaction.inputWindow(effective)) : 0
+  if (!effective || limit <= 0) return { limit: 0 }
   const cfg = Option.getOrUndefined(yield* Effect.serviceOption(Config.Service))
   let buffer: SessionCompaction.Settings["buffer"]
   if (cfg) {
     for (const e of (yield* cfg.entries()) as readonly Entry[])
       if (e.type === "document" && e.info.compaction?.buffer !== undefined) buffer = e.info.compaction.buffer
   }
-  const ceiling = SessionCompaction.calculateCeiling(info.limit, buffer)
+  const ceiling = SessionCompaction.calculateCeiling(effective, buffer)
   if (!Number.isFinite(ceiling)) return { limit }
   const compactionTrigger = Math.max(0, Math.min(limit, Math.round(ceiling)))
   return { limit, compactionTrigger, reserve: Math.max(0, limit - compactionTrigger) }
@@ -814,6 +819,7 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
       directory: SessionTable.directory,
       workspaceID: SessionTable.workspace_id,
       model: SessionTable.model,
+      metadata: SessionTable.metadata,
       epochStart: InstructionStateTable.epoch_start,
       initialValues: InstructionStateTable.initial_values,
     })
@@ -933,6 +939,7 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
     throughSeq: nonNeg(maxRow?.maxSeq),
     compactionCount: compRows.length,
     model,
+    metadata: SessionCwdStore.readStored(header.metadata).metadata,
     prompt,
     items,
     measuredPrompt: lastStep?.prompt ?? 0,
@@ -943,7 +950,7 @@ export const get = Effect.fn("SessionContextUsage.get")(function* (
   input: Input,
 ): Effect.fn.Return<SCU.Info, SessionErrors.NotFoundError | SessionErrors.MessageDecodeError, Database.Service> {
   const p = yield* loadAndPrepare(input.sessionID, input.includeText === true)
-  const limits = yield* resolveWindowLimits(p.model)
+  const limits = yield* resolveWindowLimits(p.model, p.metadata)
   const attr = attributeEpoch(p.items, p.prompt, input.topItems ?? 12)
   const system = p.prompt.system.map(({ label, source, chars, tokens, text }) => ({
     label,
