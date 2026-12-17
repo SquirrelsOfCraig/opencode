@@ -473,6 +473,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.transcript_edits.clear_gap_anchor(&session);
             if Tracked::untracked(&s.queue.starts).has_promoted_rollback(&session) && s.has_server_turn(&session) { s.confirm_start_turn(&session); }
             crate::subagents::marks::note_transcript(s, &session);
+            crate::subagents::context::note_transcript(s, &session);
             reconnect::page_in(s, &session);
             if has_inbox {
                 s.settle_inbox(&session, &delivered);

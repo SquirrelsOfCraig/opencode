@@ -291,7 +291,7 @@ impl App {
             s.forget_history(|_, x| gone.iter().any(|g| g == x));
         });
         if self.persists()
-            && !self.window.is_settings()
+            && !self.window.is_auxiliary()
             && crate::storage::is_ready()
             && self.kernel.slots.try_untracked(&crate::restore::RESTORE).is_some_and(|r| !r.hydrated())
         {

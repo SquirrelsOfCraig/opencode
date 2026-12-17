@@ -286,7 +286,7 @@ impl ConnectHost for App {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.window.is_settings() {
+        if self.window.is_auxiliary() {
             let dir = crate::servers::runtime::with_server_no_snap(self, &target, |s| connected_start_dir(s)).flatten();
             let key = key.to_owned();
             if let Some((_, handle, app)) = crate::windows::focused_main() {

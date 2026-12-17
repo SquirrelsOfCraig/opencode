@@ -153,7 +153,7 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    pub(super) fn parse(v: &Value) -> Tokens {
+    pub fn parse(v: &Value) -> Tokens {
         let n = |v: &Value| v.as_u64().unwrap_or(0);
         Tokens {
             input: n(&v["input"]),

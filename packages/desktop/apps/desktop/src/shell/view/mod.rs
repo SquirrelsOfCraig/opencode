@@ -38,6 +38,7 @@ mod rhythm_stories;
 mod safe_area;
 mod session;
 mod settings_window;
+mod subagent_monitor_window;
 pub(crate) mod server_unavailable;
 pub(crate) mod sidebar;
 pub(crate) mod splash;
@@ -195,7 +196,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // The caption buttons line up with the titlebar row at every zoom; on macOS the traffic
     // lights move to the layout's titlebar (or the 42 pt Settings window bar, `opencode#67759`).
     if cfg!(target_os = "macos") {
-        cx.set_titlebar(if s.window.is_settings() {
+        cx.set_titlebar(if s.window.is_auxiliary() {
             settings_mac_titlebar()
         } else {
             mac_titlebar(layout, zoom, chrome().bottom)
@@ -241,6 +242,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             crate::stories::page(s, p, st)
         }
         None if s.window.is_settings() => settings_window::shell(s, cx),
+        None if s.window.is_subagent_monitor() => subagent_monitor_window::shell(s, cx),
         None if crate::servers::connect_screen::should_show(s) => crate::servers::connect_screen::view(s, p, cx),
         None => shell(s, cx, zoom),
     };

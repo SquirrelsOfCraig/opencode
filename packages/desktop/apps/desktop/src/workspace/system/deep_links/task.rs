@@ -48,7 +48,7 @@ fn enqueue(task: Task) {
 /// no-op (`Start::Loading` or unhydrated restore/projects).
 fn can_start_new_session(s: &App) -> bool {
     if !s.live()
-        || s.window.is_settings()
+        || s.window.is_auxiliary()
         || !matches!(s.checkout.boot, crate::servers::runtime::Boot::Ready)
         || !s.kernel.slots.get(&crate::restore::RESTORE).hydrated()
         || !matches!(&*s.source, crate::Source::Live { writes: Some(_), .. })

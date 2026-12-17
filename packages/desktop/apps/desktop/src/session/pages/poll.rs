@@ -321,19 +321,27 @@ impl crate::App {
                         let want_adopt = self.route == crate::Route::here(owned.page.key.id.clone())
                             || self.opening.as_ref().is_some_and(|o| o.id == owned.page.key.id)
                             || self.transcripts.contains_key(&owned.page.key.id)
-                            || crate::reconnect::is_refreshing(self, &owned.page.key.id);
+                            || crate::reconnect::is_refreshing(self, &owned.page.key.id)
+                            || crate::subagents::monitor_wants_transcript(self, &owned.page.key.id);
                         if want_adopt {
                             self.land_polled_page(owned, tx);
                             shown += 1;
                             changed = true;
                         } else {
-                            if !owned.page.history
-                                && self.page_key(&owned.page.key.id).updated <= owned.page.key.updated
-                            {
-                                changed |= crate::subagents::marks::note_messages(
+                            if !owned.page.history {
+                                let fresh = self.page_key(&owned.page.key.id).updated <= owned.page.key.updated;
+                                if fresh {
+                                    changed |= crate::subagents::marks::note_messages(
+                                        self,
+                                        &owned.page.key.id,
+                                        owned.messages(),
+                                    );
+                                }
+                                changed |= crate::subagents::context::note_messages(
                                     self,
                                     &owned.page.key.id,
                                     owned.messages(),
+                                    !fresh,
                                 );
                             }
                             if let Some(pool) = &self.pages.pool {
@@ -351,19 +359,27 @@ impl crate::App {
                         let want_adopt = self.route == crate::Route::here(owned.page.key.id.clone())
                             || self.opening.as_ref().is_some_and(|o| o.id == owned.page.key.id)
                             || self.transcripts.contains_key(&owned.page.key.id)
-                            || crate::reconnect::is_refreshing(self, &owned.page.key.id);
+                            || crate::reconnect::is_refreshing(self, &owned.page.key.id)
+                            || crate::subagents::monitor_wants_transcript(self, &owned.page.key.id);
                         if want_adopt {
                             self.land_polled_page(owned, tx);
                             shown += 1;
                             changed = true;
                         } else {
-                            if !owned.page.history
-                                && self.page_key(&owned.page.key.id).updated <= owned.page.key.updated
-                            {
-                                changed |= crate::subagents::marks::note_messages(
+                            if !owned.page.history {
+                                let fresh = self.page_key(&owned.page.key.id).updated <= owned.page.key.updated;
+                                if fresh {
+                                    changed |= crate::subagents::marks::note_messages(
+                                        self,
+                                        &owned.page.key.id,
+                                        owned.messages(),
+                                    );
+                                }
+                                changed |= crate::subagents::context::note_messages(
                                     self,
                                     &owned.page.key.id,
                                     owned.messages(),
+                                    !fresh,
                                 );
                             }
                             opencode_ui::drop_off_ui(owned);

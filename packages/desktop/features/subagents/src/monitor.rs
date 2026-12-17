@@ -1,0 +1,773 @@
+//! Live **Subagent Monitor** view: a responsive card grid displaying real-time streaming
+//! previews (status, context tokens, elapsed timer, recent tool calls, reasoning snippet, and
+//! tail assistant text) across running and recently completed subagents.
+
+use opencode_kit::model::{Message, Part, SessionInfo, ToolStatus, Transcript};
+use rune::{Color, El, TextStyle, Tx, col, el, row, text};
+use session_view::focus::FocusExt;
+use session_view::palette::{Elevate as _, Pal};
+use session_view::style::{INSTANT, UI, activity_ring_sized, activity_ring_static};
+
+use crate::{ELAPSED, SubagentsHost, context, elapsed};
+
+/// Maximum number of subagent sessions automatically hydrated into `App::transcripts` while the
+/// monitor window is open (bounded to protect OS memory).
+pub const MAX_HYDRATED: usize = 16;
+
+/// Maximum number of cards rendered in the monitor grid.
+const MAX_CARDS: usize = 36;
+
+/// Tail lines shown for assistant response text inside a card preview.
+const TEXT_TAIL_LINES: usize = 9;
+/// Tail lines shown for reasoning snippet inside a card preview.
+const REASONING_TAIL_LINES: usize = 3;
+/// Maximum recent tool calls shown per card.
+const MAX_RECENT_TOOLS: usize = 3;
+
+const HEADER_TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0);
+const CARD_TITLE: TextStyle = TextStyle::new(13.0, 550.0).lh(18.0);
+const BADGE_STYLE: TextStyle = TextStyle::new(11.0, 520.0).lh(16.0);
+const BODY_TEXT: TextStyle = TextStyle::new(12.0, 420.0).lh(17.0);
+const REASONING_TEXT: TextStyle = TextStyle::new(11.5, 420.0).lh(16.0);
+const TOOL_TEXT: TextStyle = session_view::style::TOOL_CODE.lh(16.0);
+
+/// Which subagents are shown in the monitor grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonitorFilter {
+    /// Only currently running subagents (or subagents with a running descendant).
+    Active,
+    /// Running subagents pinned first, followed by recently completed subagents.
+    #[default]
+    All,
+}
+
+/// Per-window state for the Subagent Monitor (stored in a kernel `Slot`, zero fields on `App`).
+#[derive(Clone, Debug, Default)]
+pub struct MonitorState {
+    pub filter: MonitorFilter,
+    /// Bounded list of subagent session IDs currently targeted for live transcript hydration.
+    pub hydrated: Vec<String>,
+    /// Dedicated 1 Hz whole-second clock for elapsed timers in the monitor window.
+    pub clock_sec: Option<i64>,
+}
+
+/// One subagent entry sorted for display in the monitor grid.
+struct Entry<'a> {
+    info: &'a SessionInfo,
+    running: bool,
+    started: i64,
+    sort_ms: i64,
+}
+
+/// Snapshot of the latest stream activity extracted from a subagent's `Transcript`.
+struct StreamPreview<'a> {
+    tools: Vec<ToolPreview>,
+    reasoning: Option<String>,
+    reasoning_active: bool,
+    text: Option<String>,
+    has_messages: bool,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+struct ToolPreview {
+    name: String,
+    title: String,
+    status: ToolStatus,
+}
+
+/// Selects up to `MAX_HYDRATED` subagent IDs to hydrate into `App::transcripts` while the monitor
+/// window is open: all running subagents first, then most recently updated subagents.
+pub fn select_hydration_targets(host: &dyn SubagentsHost, filter: MonitorFilter) -> Vec<String> {
+    let entries = collect_entries(host, filter);
+    entries
+        .into_iter()
+        .take(MAX_HYDRATED)
+        .map(|e| e.info.id.to_string())
+        .collect()
+}
+
+/// Whether any subagent shown in the monitor is currently running (drives the 1 Hz elapsed clock).
+pub fn any_running(host: &dyn SubagentsHost) -> bool {
+    host.sessions()
+        .iter()
+        .any(|s| s.parent.is_some() && s.archived().is_none() && is_running(host, &s.id))
+}
+
+fn is_running(host: &dyn SubagentsHost, id: &str) -> bool {
+    host.running_sessions().contains(id) || crate::subtree_running(host, id)
+}
+
+fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFilter) -> Vec<Entry<'a>> {
+    let mut entries: Vec<Entry<'a>> = host
+        .monitor_sessions()
+        .iter()
+        .filter(|s| s.parent.is_some() && s.archived().is_none())
+        .filter_map(|info| {
+            let running = is_running(host, &info.id);
+            if filter == MonitorFilter::Active && !running {
+                return None;
+            }
+            let started = host.run_started(&info.id, None);
+            let sort_ms = if running {
+                started.max(info.updated).max(info.created)
+            } else {
+                info.updated.max(info.created)
+            };
+            Some(Entry { info, running, started, sort_ms })
+        })
+        .collect();
+    // Running subagents always come first, then newest activity first; tie-break on ID.
+    entries.sort_unstable_by(|a, b| {
+        b.running
+            .cmp(&a.running)
+            .then_with(|| b.sort_ms.cmp(&a.sort_ms))
+            .then_with(|| a.info.id.as_str().cmp(b.info.id.as_str()))
+    });
+    entries.truncate(MAX_CARDS);
+    entries
+}
+
+/// Renders the full Subagent Monitor surface (header bar + responsive scrollable card grid).
+pub fn view<H: SubagentsHost + 'static>(host: &H, p: &Pal, width: f32) -> El {
+    let filter = host.monitor_state().map_or(MonitorFilter::All, |m| m.filter);
+    let all_entries = collect_entries(host, MonitorFilter::All);
+    let total_count = all_entries.len();
+    let running_count = all_entries.iter().filter(|e| e.running).count();
+    let visible: Vec<Entry<'_>> = match filter {
+        MonitorFilter::All => all_entries,
+        MonitorFilter::Active => all_entries.into_iter().filter(|e| e.running).collect(),
+    };
+
+    let header = build_header::<H>(p, filter, running_count, total_count);
+    let body = if visible.is_empty() {
+        build_empty_state::<H>(p, filter, total_count)
+    } else {
+        let cols = grid_columns(width);
+        let clock_ms = host
+            .monitor_state()
+            .and_then(|m| m.clock_sec)
+            .map_or_else(|| host.now_ms(), |sec| sec * 1000);
+        let grid = build_card_grid::<H>(host, p, &visible, cols, clock_ms);
+        session_view::scroller::scroller("subagent-monitor-scroll")
+            .build::<H>(
+                p,
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll_edge_fade(12.0),
+                grid,
+            )
+    };
+
+    col()
+        .key("subagent-monitor-root")
+        .w_full()
+        .h_full()
+        .child(header)
+        .child(el().key("monitor-divider").w_full().h(1.0).fill(p.border_muted))
+        .child(body)
+}
+
+fn grid_columns(width: f32) -> usize {
+    if width >= 1060.0 {
+        3
+    } else if width >= 660.0 {
+        2
+    } else {
+        1
+    }
+}
+
+fn build_header<H: SubagentsHost + 'static>(
+    p: &Pal,
+    filter: MonitorFilter,
+    running_count: usize,
+    total_count: usize,
+) -> El {
+    let summary = if running_count > 0 {
+        format!("{running_count} running \u{00b7} {total_count} total")
+    } else if total_count > 0 {
+        format!("{total_count} total")
+    } else {
+        "Idle".to_owned()
+    };
+    let dot_color = if running_count > 0 { p.success } else { p.faint };
+
+    let left = row()
+        .key("monitor-header-left")
+        .gap(10.0)
+        .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(text("Subagent Monitor").key("title").font(HEADER_TITLE).color(p.text).single_line())
+        .child(
+            row()
+                .key("monitor-count-pill")
+                .h(22.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(11.0)
+                .fill(p.layer1)
+                .border(0.5, p.border_muted)
+                .child(status_dot(dot_color, 6.0))
+                .child(text(summary).key("summary").font(ELAPSED).color(p.muted).single_line()),
+        );
+
+    let toggle = row()
+        .key("monitor-filter-toggle")
+        .padding(2.0)
+        .gap(2.0)
+        .center_y()
+        .radius(7.0)
+        .fill(p.layer1)
+        .border(0.5, p.border_muted)
+        .child(filter_button::<H>(
+            p,
+            "filter-active",
+            format!("Active ({running_count})"),
+            filter == MonitorFilter::Active,
+            MonitorFilter::Active,
+        ))
+        .child(filter_button::<H>(
+            p,
+            "filter-all",
+            format!("All ({total_count})"),
+            filter == MonitorFilter::All,
+            MonitorFilter::All,
+        ));
+
+    row()
+        .key("monitor-header")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(12.0)
+        .center_y()
+        .child(left)
+        .child(toggle)
+}
+
+fn filter_button<H: SubagentsHost + 'static>(
+    p: &Pal,
+    key: &'static str,
+    label: String,
+    active: bool,
+    target: MonitorFilter,
+) -> El {
+    let mut btn = row()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .h(24.0)
+        .px(10.0)
+        .center()
+        .radius(5.0)
+        .focus_default(p)
+        .hover_motion(INSTANT, INSTANT)
+        .child(
+            text(label)
+                .font(BADGE_STYLE)
+                .color(if active { p.text } else { p.muted })
+                .single_line(),
+        )
+        .on_press(move |s: &mut H, tx: &mut Tx| {
+            tx.instant();
+            if let Some(m) = s.monitor_state_mut()
+                && m.filter != target
+            {
+                m.filter = target;
+            }
+        });
+    btn = if active {
+        btn.fill(p.layer2).border(0.5, p.border)
+    } else {
+        btn.hover(p.hover).press(p.pressed)
+    };
+    btn
+}
+
+fn build_empty_state<H: SubagentsHost + 'static>(p: &Pal, filter: MonitorFilter, total_count: usize) -> El {
+    let (heading, sub) = if filter == MonitorFilter::Active && total_count > 0 {
+        (
+            "No active subagents right now",
+            "Switch to All to inspect recently completed subagent streams.",
+        )
+    } else {
+        (
+            "No subagents running yet",
+            "Subagents spawned by your sessions will stream live here side-by-side.",
+        )
+    };
+    let mut box_el = col()
+        .key("monitor-empty")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .center()
+        .gap(8.0)
+        .padding(24.0)
+        .child(text(heading).font(HEADER_TITLE).color(p.muted))
+        .child(text(sub).font(UI).color(p.faint));
+    if filter == MonitorFilter::Active && total_count > 0 {
+        box_el = box_el.child(
+            row()
+                .key("monitor-show-all")
+                .role("button")
+                .label(format!("Show all {total_count}"))
+                .mt(4.0)
+                .h(28.0)
+                .px(12.0)
+                .center()
+                .radius(6.0)
+                .fill(p.layer1)
+                .border(0.5, p.border)
+                .hover(p.hover)
+                .press(p.pressed)
+                .focus_default(p)
+                .hover_motion(INSTANT, INSTANT)
+                .child(text(format!("Show all {total_count}")).font(UI).color(p.text).single_line())
+                .on_press(|s: &mut H, tx: &mut Tx| {
+                    tx.instant();
+                    if let Some(m) = s.monitor_state_mut() {
+                        m.filter = MonitorFilter::All;
+                    }
+                }),
+        );
+    }
+    box_el
+}
+
+fn build_card_grid<H: SubagentsHost + 'static>(
+    host: &H,
+    p: &Pal,
+    entries: &[Entry<'_>],
+    cols: usize,
+    clock_ms: i64,
+) -> El {
+    let mut grid = col().key("monitor-grid").w_full().padding(16.0).gap(12.0);
+    for (row_idx, chunk) in entries.chunks(cols).enumerate() {
+        let mut r = row()
+            .key(format!("monitor-row-{row_idx}"))
+            .w_full()
+            .gap(12.0)
+            .items_stretch();
+        for entry in chunk {
+            r = r.child(build_card::<H>(host, p, entry, clock_ms));
+        }
+        // Pad incomplete final row with invisible equal-flex spacers so cards keep uniform width.
+        for pad_idx in chunk.len()..cols {
+            r = r.child(el().key(format!("monitor-pad-{row_idx}-{pad_idx}")).grow(1.0).shrink().min_w(0.0));
+        }
+        grid = grid.child(r);
+    }
+    grid
+}
+
+fn build_card<H: SubagentsHost + 'static>(
+    host: &H,
+    p: &Pal,
+    entry: &Entry<'_>,
+    clock_ms: i64,
+) -> El {
+    let id = entry.info.id.as_str();
+    let transcript = host.monitor_transcript(id);
+    let preview = transcript.map(extract_preview);
+    let (badge_label, badge_color) = status_badge(host, p, entry, preview.as_ref());
+    let ctx_label = subagent_ctx_label(host, entry.info, transcript);
+    let elapsed_label = format_elapsed(entry, clock_ms);
+    let agent_name = session_view::activity::events::agent_name(Some(entry.info.agent.as_ref()));
+    let title = if entry.info.title.trim().is_empty() {
+        "Subagent"
+    } else {
+        entry.info.title.as_ref()
+    };
+
+    let sw_quiet = host.software_decorative_reduced();
+    let status_indicator = if entry.running && !host.subagent_failed(id) && !host.subagent_waiting(id) {
+        if sw_quiet {
+            activity_ring_static(p, 12.0)
+        } else {
+            activity_ring_sized(p, 12.0)
+        }
+    } else {
+        status_dot(badge_color, 7.0)
+    };
+
+    let status_pill = row()
+        .key("status-pill")
+        .h(20.0)
+        .px(6.0)
+        .gap(5.0)
+        .center_y()
+        .radius(10.0)
+        .fill(badge_color.alpha(0.14))
+        .child(status_indicator)
+        .child(text(badge_label).font(BADGE_STYLE).color(badge_color).single_line());
+
+    let mut meta_row = row().key("meta").gap(8.0).center_y();
+    if let Some(ctx) = ctx_label {
+        meta_row = meta_row.child(text(ctx).key("ctx").font(ELAPSED).color(p.faint).single_line());
+    }
+    if let Some(time) = elapsed_label {
+        meta_row = meta_row.child(text(time).key("elapsed").font(ELAPSED).color(p.muted).single_line());
+    }
+
+    let top_row = row()
+        .key("card-top")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(status_pill)
+        .children(agent_name.map(|name| session_view::popover::badge(p, &name).key("agent")))
+        .child(el().grow(1.0).shrink().min_w(0.0))
+        .child(meta_row);
+
+    let title_row = text(title.to_owned())
+        .key("card-title")
+        .dir(rune::Direction::Auto)
+        .font(CARD_TITLE)
+        .color(p.text)
+        .truncate()
+        .w_full();
+
+    let header = col()
+        .key("card-header")
+        .w_full()
+        .gap(6.0)
+        .child(top_row)
+        .child(title_row);
+
+    let body = build_card_body(p, preview.as_ref(), entry.running);
+
+    let open_id = id.to_owned();
+    let card_border = if entry.running { p.border } else { p.border_muted };
+
+    col()
+        .key(format!("monitor-card-{id}"))
+        .role("button")
+        .label(format!("{title} ({badge_label})"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(p.layer1)
+        .border(0.5, card_border)
+        .elevate(p.raised)
+        .hover(p.row_active)
+        .press(p.pressed)
+        .focus_default(p)
+        .hover_motion(INSTANT, INSTANT)
+        .child(header)
+        .child(body)
+        .on_press(move |s: &mut H, tx: &mut Tx| {
+            tx.instant();
+            s.open_monitored_subagent(&open_id, tx);
+        })
+}
+
+fn build_card_body(p: &Pal, preview: Option<&StreamPreview<'_>>, running: bool) -> El {
+    let mut well = col()
+        .key("card-body")
+        .w_full()
+        .h(176.0)
+        .padding(10.0)
+        .gap(6.0)
+        .radius(6.0)
+        .fill(p.bg_base)
+        .border(0.5, p.border_muted)
+        .clip_soft(0.0);
+
+    let Some(prev) = preview else {
+        return well.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .child(text("Loading stream\u{2026}").font(UI).color(p.faint)),
+        );
+    };
+
+    let has_content = !prev.tools.is_empty() || prev.reasoning.is_some() || prev.text.is_some();
+    if !has_content {
+        let msg = if running {
+            "Waiting for output\u{2026}"
+        } else if prev.has_messages {
+            "Completed with no text output"
+        } else {
+            "No messages yet"
+        };
+        return well.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .child(text(msg).font(UI).color(p.faint)),
+        );
+    }
+
+    if !prev.tools.is_empty() {
+        let mut tools_col = col().key("tools").w_full().gap(3.0);
+        for (idx, tool) in prev.tools.iter().enumerate() {
+            let dot_color = match tool.status {
+                ToolStatus::Running => p.accent,
+                ToolStatus::Pending => p.faint,
+                ToolStatus::Completed => p.success,
+                ToolStatus::Error => p.danger,
+            };
+            let label = if tool.title.is_empty() {
+                tool.name.clone()
+            } else {
+                format!("{}: {}", tool.name, tool.title)
+            };
+            tools_col = tools_col.child(
+                row()
+                    .key(format!("tool-{idx}"))
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(status_dot(dot_color, 5.0))
+                    .child(
+                        text(label)
+                            .font(TOOL_TEXT)
+                            .color(if tool.status == ToolStatus::Error { p.danger } else { p.muted })
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        well = well.child(tools_col);
+    }
+
+    if let Some(reasoning) = &prev.reasoning {
+        let accent = if prev.reasoning_active { p.accent } else { p.border };
+        well = well.child(
+            row()
+                .key("reasoning")
+                .w_full()
+                .gap(6.0)
+                .items_stretch()
+                .child(el().w(2.0).radius(1.0).fill(accent))
+                .child(
+                    text(reasoning.clone())
+                        .dir(rune::Direction::Auto)
+                        .font(REASONING_TEXT)
+                        .color(p.muted)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    if let Some(reply) = &prev.text {
+        well = well.child(
+            text(reply.clone())
+                .key("reply-tail")
+                .dir(rune::Direction::Auto)
+                .font(BODY_TEXT)
+                .color(p.text)
+                .w_full(),
+        );
+    }
+
+    well
+}
+
+fn status_dot(color: Color, size: f32) -> El {
+    el().w(size).h(size).radius(size * 0.5).fill(color)
+}
+
+fn status_badge(
+    host: &dyn SubagentsHost,
+    p: &Pal,
+    entry: &Entry<'_>,
+    preview: Option<&StreamPreview<'_>>,
+) -> (&'static str, Color) {
+    let id = entry.info.id.as_str();
+    if host.subagent_failed(id) {
+        return ("Failed", p.danger);
+    }
+    if host.subagent_waiting(id) {
+        return ("Waiting", p.warning);
+    }
+    if entry.running {
+        if let Some(prev) = preview {
+            if prev.tools.iter().any(|t| t.status == ToolStatus::Running) {
+                return ("Tool", p.info);
+            }
+            if prev.reasoning_active {
+                return ("Thinking", p.accent);
+            }
+        }
+        if let Some(state) = host.subagent_state(id) {
+            return (state, p.accent);
+        }
+        return ("Running", p.success);
+    }
+    match entry.info.outcome_str() {
+        Some("failed") => ("Failed", p.danger),
+        Some("interrupted") => ("Stopped", p.warning),
+        _ => ("Done", p.muted),
+    }
+}
+
+fn subagent_ctx_label(
+    host: &dyn SubagentsHost,
+    info: &SessionInfo,
+    transcript: Option<&Transcript>,
+) -> Option<String> {
+    let live_ctx = host.subagent_context(&info.id);
+    let ctx = transcript
+        .and_then(|t| context::messages_context(&t.messages, info.revert()))
+        .or(live_ctx);
+    ctx.map(|c| format!("{} ctx", session_view::compaction::compact(c)))
+}
+
+fn format_elapsed(entry: &Entry<'_>, clock_ms: i64) -> Option<String> {
+    if entry.running {
+        let ms = (entry.started > 0).then(|| (clock_ms - entry.started).max(0))?;
+        return Some(elapsed(ms));
+    }
+    let start = entry.info.created;
+    let end = entry.info.idle.get().unwrap_or(entry.info.updated);
+    if start > 0 && end >= start {
+        Some(elapsed(end - start))
+    } else {
+        None
+    }
+}
+
+fn extract_preview<'a>(transcript: &'a Transcript) -> StreamPreview<'a> {
+    let has_messages = !transcript.messages.is_empty();
+    let mut tools: Vec<ToolPreview> = Vec::new();
+    let mut reasoning: Option<(std::borrow::Cow<'_, str>, bool)> = None;
+    let mut reply_text: Option<std::borrow::Cow<'_, str>> = None;
+
+    // Walk backward from the latest assistant turn until the preceding user message.
+    for msg in transcript.messages.iter().rev() {
+        match msg {
+            Message::User { .. } => break,
+            Message::Assistant(a) => {
+                for part in a.parts.iter().rev() {
+                    match part {
+                        Part::Tool(tool) if tools.len() < MAX_RECENT_TOOLS => {
+                            tools.push(ToolPreview {
+                                name: tool.name.as_str().to_owned(),
+                                title: tool.title(),
+                                status: tool.status.clone(),
+                            });
+                        }
+                        Part::Reasoning { text, completed, .. } if reasoning.is_none() => {
+                            if !text.is_blank() {
+                                reasoning = Some((text.as_cow(), completed.get().is_none()));
+                            }
+                        }
+                        Part::Text { text } if reply_text.is_none() => {
+                            if !text.is_blank() {
+                                reply_text = Some(text.as_cow());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if reply_text.is_some() && reasoning.is_some() && tools.len() >= MAX_RECENT_TOOLS {
+            break;
+        }
+    }
+    tools.reverse();
+
+    let (reasoning_snippet, reasoning_active) = match reasoning {
+        Some((s, active)) => (Some(tail_lines(s.trim(), REASONING_TAIL_LINES, 220)), active),
+        None => (None, false),
+    };
+    let text_lines = if !tools.is_empty() && reasoning_snippet.is_some() {
+        4
+    } else if !tools.is_empty() || reasoning_snippet.is_some() {
+        6
+    } else {
+        TEXT_TAIL_LINES
+    };
+    let text_snippet = reply_text.map(|s| tail_lines(s.trim(), text_lines, 560));
+
+    StreamPreview {
+        tools,
+        reasoning: reasoning_snippet,
+        reasoning_active,
+        text: text_snippet,
+        has_messages,
+        _marker: std::marker::PhantomData,
+    }
+}
+
+/// Compact footer action inside the composer activity popover to open the Subagent Monitor window.
+pub(crate) fn popover_footer<H: SubagentsHost + 'static>(host: &H, p: &Pal) -> Option<El> {
+    if !host.can_open_subagent_monitor() {
+        return None;
+    }
+    let btn = row()
+        .key("activity-open-monitor")
+        .role("menuitem")
+        .label("Monitor all subagents")
+        .w_full()
+        .h(crate::panel_row())
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(crate::ROW_RADIUS)
+        .focus_default(p)
+        .hover(p.row_active)
+        .press(p.pressed)
+        .hover_motion(INSTANT, INSTANT)
+        .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_EYE, 14.0).color(p.icon_muted))
+        .child(text("Monitor all").font(UI).color(p.text).single_line())
+        .child(el().grow(1.0).shrink().min_w(0.0))
+        .child(text("Open window").font(ELAPSED).color(p.faint).single_line())
+        .on_press(|s: &mut H, tx: &mut Tx| {
+            tx.instant();
+            crate::shells::set_open(s, false);
+            s.open_subagent_monitor(tx);
+        });
+    Some(
+        col()
+            .key("activity-monitor-footer")
+            .w_full()
+            .child(session_view::popover::divider(p, "monitor-rule"))
+            .child(el().w_full().padding(crate::PANEL_PAD).child(btn)),
+    )
+}
+
+/// Extracts the last `max_lines` non-empty lines (capped at `max_chars`) so streaming tokens
+/// remain visible at the tail of each card.
+fn tail_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut kept: Vec<&str> = Vec::with_capacity(max_lines);
+    for line in s.lines().rev() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() && kept.is_empty() {
+            continue;
+        }
+        kept.push(trimmed);
+        if kept.len() >= max_lines {
+            break;
+        }
+    }
+    kept.reverse();
+    let joined = kept.join("\n");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let skip = joined.chars().count().saturating_sub(max_chars);
+    let byte_start = joined.char_indices().nth(skip).map_or(0, |(i, _)| i);
+    format!("\u{2026}{}", joined[byte_start..].trim_start())
+}

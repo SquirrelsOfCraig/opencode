@@ -364,8 +364,9 @@ pub(super) fn browser_pane_bytes(browser: &crate::browser::BrowserPane) -> usize
     total
 }
 
-/// Estimates heap bytes owned by live subagent row tracking (`AGENT_ROWS`) and per-server
-/// subagent failure sets (`SUBAGENT_FAILURES`), disjoint from `app.subagents.shells`.
+/// Estimates heap bytes owned by live subagent row tracking (`AGENT_ROWS`), per-server
+/// subagent failure sets (`SUBAGENT_FAILURES`), and per-server subagent context-token maps
+/// (`SUBAGENT_CONTEXT`), disjoint from `app.subagents.shells`.
 pub(super) fn agent_rows_bytes(app: &App) -> usize {
     let slots = &app.kernel.slots;
     slots
@@ -375,6 +376,11 @@ pub(super) fn agent_rows_bytes(app: &App) -> usize {
             slots
                 .try_untracked(&crate::subagents::SUBAGENT_FAILURES)
                 .map_or(0, |f| f.estimated_bytes()),
+        )
+        .saturating_add(
+            slots
+                .try_untracked(&crate::subagents::SUBAGENT_CONTEXT)
+                .map_or(0, |c| c.estimated_bytes()),
         )
 }
 

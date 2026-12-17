@@ -157,7 +157,7 @@ impl crate::App {
         Some((server.clone(), id))
     }
 
-    fn is_prefetch_cached(&self, id: &str) -> bool {
+    pub(crate) fn is_prefetch_cached(&self, id: &str) -> bool {
         if self.queue.starts.has(id) {
             return true;
         }

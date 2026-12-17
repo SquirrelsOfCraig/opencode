@@ -17,6 +17,8 @@ use super::store::Frame;
 const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
 /// Desktop's Settings window size, in points, when none was saved (`windows/index.ts`, `opencode#67759`).
 const SETTINGS_DEFAULT_SIZE: (f32, f32) = (980.0, 720.0);
+/// Default size for the popped-out Subagent Monitor window, in points, when none was saved.
+const MONITOR_DEFAULT_SIZE: (f32, f32) = (1120.0, 740.0);
 
 /// A frame a window restores to: its top-left and its content size, in desktop pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,8 +169,16 @@ pub fn first(displays: &[Display]) -> Option<Frame> {
 /// Where a Settings window with nothing saved opens (980 x 720 points, centred on the primary
 /// display, matching Desktop's `openSettings`, `opencode#67759`).
 pub fn settings_default(displays: &[Display]) -> Option<Frame> {
+    centered_default(displays, SETTINGS_DEFAULT_SIZE)
+}
+
+pub fn monitor_default(displays: &[Display]) -> Option<Frame> {
+    centered_default(displays, MONITOR_DEFAULT_SIZE)
+}
+
+fn centered_default(displays: &[Display], size: (f32, f32)) -> Option<Frame> {
     let primary = displays.iter().find(|d| d.primary).or(displays.first())?;
-    let (w, h) = size_on(primary, SETTINGS_DEFAULT_SIZE);
+    let (w, h) = size_on(primary, size);
     let x = primary.position.0 + (primary.size.0 as i32 - w as i32).max(0) / 2;
     let y = primary.position.1 + (primary.size.1 as i32 - h as i32).max(0) / 2;
     let display = [primary.position.0, primary.position.1, primary.size.0 as i32, primary.size.1 as i32];

@@ -527,6 +527,14 @@ pub fn open_settings_window(s: &App, page: crate::settings::pages::Page, server:
     open(s, Window::settings(page, server), frame, false).is_some()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn monitor_frame() -> Option<Frame> {
+    let displays = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    store::load_frame(super::SUBAGENT_MONITOR_WINDOW_ID)
+        .and_then(|f| if displays.is_empty() { Some(f) } else { super::placement::fit(f, &displays) })
+        .or_else(|| super::placement::monitor_default(&displays))
+}
+
 /// Opens `w` beside the open ones: at `frame` (else where the system puts a new window), and
 /// `inactive`, without taking focus from the window the user works in.
 #[cfg(not(target_arch = "wasm32"))]
@@ -559,7 +567,7 @@ fn window(w: Window, frame: Option<Frame>) -> WindowSpec<App> {
 fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> WindowSpec<App> {
     w.placement.set(super::placement::Placement::opening(frame.as_ref()));
     w.scale = display_scale(frame.as_ref()).unwrap_or(0.0);
-    let (id, life, is_settings) = (w.id.clone(), w.life, w.is_settings());
+    let (id, life, is_settings, is_monitor, is_aux) = (w.id.clone(), w.life, w.is_settings(), w.is_subagent_monitor(), w.is_auxiliary());
     // What this window's view read from layout when it last rested or closed: its first view
     // is given the same rects, and runs once when the layout agrees with them.
     let layout = life.saved().then(|| (store::load_layout(&id), id.clone()));
@@ -571,14 +579,12 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
     #[cfg(not(target_arch = "wasm32"))]
     let (preview_win, preview_rel) = (preview_popup.clone(), preview_popup);
     let mut app_spec = AppSpec { families: crate::appearance::launch_families(), ..crate::spec(App::new) };
-    if is_settings {
-        app_spec.size = (980.0, 720.0);
-    }
+    if is_settings { app_spec.size = (980.0, 720.0); } else if is_monitor { app_spec.size = (1120.0, 740.0); }
     let boot_id = id.clone();
     let app = crate::rune_app(app_spec).init_send(
         move || match boot {
             BootHandoff::Loaded(prewarmed) => prewarmed,
-            BootHandoff::Unloaded => PrewarmedWindowBoot::load(&boot_id, is_settings),
+            BootHandoff::Unloaded => PrewarmedWindowBoot::load(&boot_id, is_aux),
         },
         move |boot| {
             let mut app = App::new_in_prewarmed(w, boot);
@@ -593,7 +599,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
         .on_window_released(move |_| preview_rel.on_window_released());
     // The saved layout's titlebar before the window exists: the first frame is drawn once.
     #[cfg(target_os = "macos")]
-    let app = app.titlebar(if is_settings { crate::view::settings_mac_titlebar() } else { crate::view::saved_mac_titlebar() });
+    let app = app.titlebar(if is_aux { crate::view::settings_mac_titlebar() } else { crate::view::saved_mac_titlebar() });
     let handle = app.handle();
     let ready = handle.clone();
     let mut motion_log = crate::motion_log::Log::default();
@@ -621,9 +627,8 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
                 s.launch.inbox_wake = Some(wake);
                 #[cfg(not(target_arch = "wasm32"))]
                 s.workspace_panes.browser.host.set_message_waker(browser);
-                if s.window.is_settings() {
-                    tx.set_title(crate::view::settings_window_title());
-                }
+                if s.window.is_settings() { tx.set_title(crate::view::settings_window_title()); }
+                else if s.window.is_subagent_monitor() { tx.set_title("Subagent Monitor \u{00b7} OpenCode"); }
                 crate::launch::ready(s, tx)
             })
         })
@@ -679,7 +684,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
         })
         .on_close_request(|s, tx| {
             #[cfg(not(target_arch = "wasm32"))]
-            if !s.window.is_settings() && !cfg!(target_os = "macos") && !s.other_windows() && s.defer_last_close(tx) {
+            if !s.window.is_auxiliary() && !cfg!(target_os = "macos") && !s.other_windows() && s.defer_last_close(tx) {
                 return rune::CloseResponse::Defer;
             }
             rune::CloseResponse::Close
@@ -695,7 +700,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
                 crate::windows::quit_saved(&s.window.id);
                 return;
             }
-            if !s.window.is_settings() {
+            if !s.window.is_auxiliary() {
                 crate::plugin_host::on_app_before_quit(Some(s));
                 crate::background_notice::on_quit(s);
                 // Before the state is saved: stop any in-flight engine download and either detach
@@ -728,7 +733,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
             s.save_on_quit();
         })
         .on_close(|s, _| {
-            let is_quit = !s.window.is_settings() && (rune::quitting() || (!cfg!(target_os = "macos") && !s.other_windows()));
+            let is_quit = !s.window.is_auxiliary() && (rune::quitting() || (!cfg!(target_os = "macos") && !s.other_windows()));
             if is_quit {
                 crate::plugin_host::on_app_before_quit(Some(s));
                 crate::background_notice::on_quit(s);
@@ -736,7 +741,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
                 browser_pane::installer::quit();
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if !s.window.is_settings() && (is_quit || !s.other_windows()) {
+            if !s.window.is_auxiliary() && (is_quit || !s.other_windows()) {
                 if !cfg!(target_os = "macos")
                     && is_quit
                     && crate::updater::handoff_quit()
@@ -779,9 +784,8 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
     // the front, so its window would open behind theirs, covered, and stop drawing. Above every
     // window instead, without taking the focus.
     spec.options.always_on_top = crate::flag("--launch-trace-on-top");
-    if is_settings {
-        spec.options.min_size = Some((420.0, 360.0));
-    }
+    if is_settings { spec.options.min_size = Some((420.0, 360.0)); }
+    else if is_monitor { spec.options.min_size = Some((460.0, 360.0)); }
     if let Some(f) = frame {
         spec.options.position = f.x.zip(f.y);
         spec.options.physical_size = Some((f.width, f.height));

@@ -310,6 +310,7 @@ mod native {
             };
             if last {
                 close_settings_window();
+                super::super::monitor::close_subagent_monitor_window();
             }
             crate::plugin_host::on_host_window_closed(host_window_count());
             if effect == life::LifeEffect::Keep

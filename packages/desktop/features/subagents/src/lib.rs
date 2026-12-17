@@ -10,13 +10,17 @@
 
 pub mod activity;
 mod cache;
+pub mod context;
 pub mod jobs;
 pub mod marks;
+pub mod monitor;
 pub mod reply;
 pub mod shells;
 
 pub use cache::running_subagents;
+pub use context::SubagentContext;
 pub use marks::SubagentFailures;
+pub use monitor::{MonitorFilter, MonitorState};
 
 use std::collections::HashSet;
 
@@ -175,6 +179,18 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn subagent_failures_mut(&mut self) -> Option<&mut SubagentFailures> {
         None
     }
+    /// Latest known context token count for subagent `id` (tracked read for open activity rows).
+    fn subagent_context(&self, _id: &str) -> Option<u64> {
+        None
+    }
+    /// Untracked read of the host's live subagent context tracker, used to skip no-op mutations.
+    fn subagent_context_untracked(&self) -> Option<&SubagentContext> {
+        None
+    }
+    /// Tracked mutable access to the host's live subagent context tracker.
+    fn subagent_context_mut(&mut self) -> Option<&mut SubagentContext> {
+        None
+    }
     /// Whether shell call `call`'s timeline console is currently open (and thus follows its
     /// shell's live output).
     fn is_shell_console_open(&self, call: &session_view::tools::Call<'_>) -> bool {
@@ -244,6 +260,14 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
 
     /// Updates the host's dedicated activity-panel clock second.
     fn set_activity_clock_sec(&mut self, _second: i64) {}
+
+    fn can_open_subagent_monitor(&self) -> bool { false }
+    fn open_subagent_monitor(&mut self, _tx: &mut Tx) {}
+    fn monitor_state(&self) -> Option<&MonitorState> { None }
+    fn monitor_state_mut(&mut self) -> Option<&mut MonitorState> { None }
+    fn monitor_transcript(&self, id: &str) -> Option<&Transcript> { self.transcript(id) }
+    fn monitor_sessions(&self) -> &[SessionInfo] { self.sessions() }
+    fn open_monitored_subagent(&mut self, id: &str, tx: &mut Tx) { self.navigate_to_session(id, tx); }
 }
 
 /// `id` and its loaded parents, up to 32 steps.
@@ -595,7 +619,7 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
         let (visible, hover, stop_key) = (child.clone(), child.clone(), child.clone());
         let name = subagent_name(it);
         let model = host.subagent_model(&it.session);
-        let meta = subagent_meta(host, &it.session);
+        let meta = context::subagent_meta(host, &it.session);
         let ms = (it.started > 0).then(|| clock - it.started);
         let end_el = shells_view::end(host, p, &it.session, activity::Kind::Subagent, ms, layout.time_w);
         let provider_icon = model.as_ref().and_then(|m| m.provider_icon);
@@ -620,12 +644,11 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
     for sh in &layout.shell_items {
         list = list.child(shells_view::row_of(host, p, sh, layout.time_w));
     }
-    // `MenuScroll` (`activity-chips.tsx:214`). What it holds comes in with the list, not on fades
-    // of its own.
     let rows = session_view::scroller::scroller(format!("activity-scroll-{id}"))
         .bar(session_view::scroller::Bar::MenuScroll)
         .build::<H>(p, col().w_full().h(layout.h).scroll_edge_fade(12.0).scroll_margin(PANEL_PAD).instant_changes(), list);
-    Some(build_panel_frame(host.knobs(), p, id, layout.width, layout.label, rows).on_press(|_: &mut H| {}))
+    let footer = (!layout.items.is_empty()).then(|| monitor::popover_footer(host, p)).flatten();
+    Some(build_panel_frame(host.knobs(), p, id, layout.width, layout.label, rows, footer).on_press(|_: &mut H| {}))
 }
 
 struct PanelLayout {
@@ -644,6 +667,13 @@ pub(crate) fn panel_width() -> f32 {
     rune::memo::window_width().map_or(PANEL_W, |w| (w - 16.0).clamp(0.0, PANEL_W))
 }
 
+/// Maximum list height for the activity popover: tall enough to show many subagents,
+/// while staying below the window titlebar above `activity-chip-{id}`.
+fn panel_max_height(id: &str) -> f32 {
+    let chip = format!("activity-chip-{id}");
+    rune::memo::window_layout_with(&chip, |r| (r[1] - 98.0).clamp(160.0, PANEL_MAX_H)).unwrap_or(PANEL_MAX_H)
+}
+
 fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayout> {
     let items = running_subagents(host, id);
     let scripts = jobs::scripts(host, id);
@@ -660,7 +690,7 @@ fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayou
     let task_w = |it: &Running| {
         let name = subagent_name(it);
         let badge = if name.is_empty() { 0.0 } else { shells_view::badge_w(&name) + 6.0 };
-        let meta = subagent_meta(host, &it.session).map_or(0.0, |m| width(&m, ELAPSED) + 6.0);
+        let meta = context::subagent_meta(host, &it.session).map_or(0.0, |m| width(&m, ELAPSED) + 6.0);
         badge + width(&it.label, UI) + meta
     };
     let label_w = items.iter().map(task_w).fold(0.0, f32::max);
@@ -678,7 +708,7 @@ fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayou
     let width = if scripts.is_empty() && shell_items.is_empty() { natural.clamp(PANEL_MIN_W, PANEL_W).ceil().min(panel_width()) } else { panel_width() };
     let n = items.len() + scripts.len() + media.len() + shell_items.len();
     let sep_h = if !items.is_empty() && (!scripts.is_empty() || !media.is_empty() || !shell_items.is_empty()) { 9.0 } else { 0.0 };
-    let h = (n as f32 * panel_row() + sep_h + 2.0 * PANEL_PAD).min(PANEL_MAX_H);
+    let h = (n as f32 * panel_row() + sep_h + 2.0 * PANEL_PAD).min(panel_max_height(id));
     let label = activity::summary(items.len(), scripts.len() + media.len(), jobs::media_count(&media), shell_items.len()).label;
     Some(PanelLayout { items, scripts, media, shell_items, time_w, width, h, label })
 }
@@ -686,23 +716,6 @@ fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayou
 /// The agent's name in its column: none for the default `general` agent (`events::agent_name`).
 fn subagent_name(it: &Running) -> String {
     session_view::activity::events::agent_name(Some(&it.agent)).unwrap_or_default()
-}
-
-pub(crate) fn subagent_meta(host: &dyn SubagentsHost, id: &str) -> Option<String> {
-    let state = host.subagent_state(id);
-    let ctx = host.transcript(id).and_then(|t| {
-        t.messages.iter().rev().find_map(|m| match m {
-            opencode_kit::model::Message::Assistant(a) => a.tokens().map(|tok| tok.context()).filter(|&c| c > 0),
-            _ => None,
-        })
-    });
-    let ctx_label = ctx.map(|c| format!("{} ctx", session_view::compaction::compact(c)));
-    match (state, ctx_label) {
-        (Some(st), Some(c)) => Some(format!("{st} \u{00b7} {c}")),
-        (Some(st), None) => Some(st.to_owned()),
-        (None, Some(c)) => Some(c),
-        (None, None) => None,
-    }
 }
 
 fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&SubagentModel>, meta: Option<String>, leading: El, end_el: El) -> El {
@@ -728,7 +741,7 @@ fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&
         // comes before its task.
         .children((!name.is_empty()).then(|| session_view::popover::badge(p, &name).key("agent")))
         .child(text(it.label.clone()).key("label").dir(rune::Direction::Auto).font(UI).color(p.muted).truncate_fade_width(shells_view::TITLE_FADE_EM).grow(1.0).shrink().min_w(0.0))
-        .children(meta.map(|m| text(m).key("meta").font(ELAPSED).color(p.faint)))
+        .children(meta.map(|m| text(m).key("meta").font(ELAPSED).color(p.faint).single_line()))
         .child(end_el);
     if let Some(m) = model {
         let mut tip = match &m.variant {
@@ -744,7 +757,7 @@ fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&
     r
 }
 
-fn build_panel_frame(knobs: &Knobs, p: &Pal, id: &str, width: f32, label: String, rows: El) -> El {
+fn build_panel_frame(knobs: &Knobs, p: &Pal, id: &str, width: f32, label: String, rows: El, footer: Option<El>) -> El {
     col()
         .key(format!("activity-panel-{id}"))
         .role("menu")
@@ -757,22 +770,17 @@ fn build_panel_frame(knobs: &Knobs, p: &Pal, id: &str, width: f32, label: String
         .clip_soft(0.0)
         .transition(session_view::popover::motion::transition(knobs, rune::Side::Top, rune::Align::Start))
         .child(rows)
+        .children(footer)
 }
 
-/// A row coming on screen prefetches its session; one scrolling within the list asks nothing
-/// more (`on_layout` would ask on every frame of the scroll).
 fn prefetch_on_visible(host: &mut dyn SubagentsHost, id: &str, on: bool, tx: &mut Tx) {
     tx.live_only();
-    if on {
-        host.prefetch_session(id);
-    }
+    if on { host.prefetch_session(id); }
 }
 
 fn prefetch_on_hover(host: &mut dyn SubagentsHost, id: &str, inside: bool, tx: &mut Tx) {
     tx.live_only();
-    if inside {
-        host.prefetch_session(id);
-    }
+    if inside { host.prefetch_session(id); }
 }
 
 fn open_child_instant(host: &mut dyn SubagentsHost, parent: &str, child: &str, title: &str, agent: &str, tx: &mut Tx) {
@@ -791,8 +799,8 @@ pub(crate) const PANEL_W: f32 = 420.0;
 pub(crate) fn panel_row() -> f32 {
     if session_view::style::hover_none() { 44.0 } else { 28.0 }
 }
-/// Desktop's `max-height: min(270px, …)`.
-const PANEL_MAX_H: f32 = 270.0;
+/// Generous max list height (clamped further by available room above the chip in `panel_max_height`).
+const PANEL_MAX_H: f32 = 560.0;
 
 /// The run time in the list: 11pt, tabular figures.
 pub(crate) const ELAPSED: rune::TextStyle = rune::TextStyle::new(11.0, 440.0).lh(16.0).features("\"tnum\"");

@@ -47,7 +47,7 @@ fn close_other_windows(exclude_id: &str, keep_id: Option<&str>) {
     let others: Vec<_> = OPEN.with(|o| {
         o.borrow()
             .iter()
-            .filter(|w| w.id != exclude_id && Some(w.id.as_str()) != keep_id && (w.life.saved() || w.life.is_settings()))
+            .filter(|w| w.id != exclude_id && Some(w.id.as_str()) != keep_id && (w.life.saved() || w.life.is_auxiliary()))
             .map(|w| w.app.clone())
             .collect()
     });
@@ -116,6 +116,7 @@ impl App {
                             super::life::Life::Open
                                 | super::life::Life::Torn
                                 | super::life::Life::Settings
+                                | super::life::Life::SubagentMonitor
                                 | super::life::Life::Closing
                         )
                 })
@@ -128,7 +129,7 @@ impl App {
     /// active session tab only when no closable panel tab is open.
     pub(crate) fn close_tab_key(&mut self, tx: &mut Tx) {
         // Popped-out Settings window: ⌘W closes the window (`shell.tsx` `settings.window.close`, `opencode#67759`).
-        if self.window.is_settings() {
+        if self.window.is_auxiliary() {
             tx.close_window();
             return;
         }
@@ -140,7 +141,7 @@ impl App {
 
     /// ⌥⌘W / Ctrl+Alt+W (`Bind::TabCloseSession`): closes the active session tab directly.
     pub(crate) fn close_session_tab_key(&mut self, tx: &mut Tx) {
-        if self.window.is_settings() {
+        if self.window.is_auxiliary() {
             tx.close_window();
             return;
         }
@@ -209,7 +210,7 @@ impl App {
 
     /// ⇧⌘W and Close Window.
     pub(crate) fn close_window(&mut self, tx: &mut Tx) {
-        if self.window.is_settings() {
+        if self.window.is_auxiliary() {
             tx.close_window();
             return;
         }
@@ -226,7 +227,7 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let id = self.window.id.clone();
-            if self.window.is_settings() {
+            if self.window.is_auxiliary() {
                 let lead = super::focused_main().filter(|(lead_id, _, _)| lead_id != &id);
                 close_other_windows(&id, lead.as_ref().map(|(lead_id, _, _)| lead_id.as_str()));
                 // Delegate to the lead main window's `close_all_windows` so it applies the

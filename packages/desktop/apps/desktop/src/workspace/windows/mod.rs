@@ -20,6 +20,7 @@ use crate::App;
 pub mod close;
 #[cfg(not(target_arch = "wasm32"))]
 mod life;
+mod monitor;
 mod open;
 pub mod peer;
 pub(crate) mod persist_poll;
@@ -37,6 +38,10 @@ mod tray;
 #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 pub(crate) mod tear_stories;
 
+pub use monitor::{open_session_in_main, open_subagent_monitor_window};
+pub(crate) use monitor::any_subagent_monitor_open;
+#[cfg(not(target_arch = "wasm32"))]
+pub use monitor::SUBAGENT_MONITOR_WINDOW_ID;
 pub use open::{new_window, open_settings_window};
 pub use persistence::quit_saved;
 pub use settings_sync::{sync_color_scheme, sync_keep_service_running, sync_server_removed, sync_settings, sync_zoom};
@@ -60,6 +65,7 @@ pub enum Kind {
     #[default]
     Main,
     Settings,
+    SubagentMonitor,
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use open::{launch, open_rest, opened};
@@ -124,27 +130,24 @@ impl Window {
         Window { id, fresh, ..Window::default() }
     }
 
-    /// The dedicated popped-out Settings window (`opencode#67759`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn settings(page: crate::settings::pages::Page, server: opencode_kit::servers::ServerKey) -> Window {
-        Window {
-            id: SETTINGS_WINDOW_ID.to_owned(),
-            kind: Kind::Settings,
-            settings_target: Some((page, server)),
-            life: life::Life::Settings,
-            ..Window::default()
-        }
+        Window { id: SETTINGS_WINDOW_ID.to_owned(), kind: Kind::Settings, settings_target: Some((page, server)), life: life::Life::Settings, ..Window::default() }
     }
 
+    /// The dedicated popped-out Subagent Monitor window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn subagent_monitor() -> Window {
+        Window { id: SUBAGENT_MONITOR_WINDOW_ID.to_owned(), kind: Kind::SubagentMonitor, life: life::Life::SubagentMonitor, ..Window::default() }
+    }
     /// Whether this window is the dedicated popped-out Settings window.
-    pub fn is_settings(&self) -> bool {
-        self.kind == Kind::Settings
-    }
-
+    pub fn is_settings(&self) -> bool { self.kind == Kind::Settings }
+    /// Whether this window is the dedicated popped-out Subagent Monitor window.
+    pub fn is_subagent_monitor(&self) -> bool { self.kind == Kind::SubagentMonitor }
+    /// Whether this window is a dedicated auxiliary window (Settings or Subagent Monitor).
+    pub fn is_auxiliary(&self) -> bool { self.kind != Kind::Main }
     /// A window that keeps nothing: headless runs and tests.
-    pub fn unsaved() -> Window {
-        Window::default()
-    }
+    pub fn unsaved() -> Window { Window::default() }
 }
 
 /// The profile's first saved window (a new one when none was saved), so a headless harness run
@@ -701,13 +704,9 @@ pub(super) fn for_each_other_live_window(exclude_id: &str, mut f: impl FnMut(App
     }
 }
 
-/// Closes the popped-out Settings window when the last main window closes
-/// (`packages/desktop/src/main/windows/index.ts`, `opencode#67759`).
 #[cfg(not(target_arch = "wasm32"))]
 fn close_settings_window() {
-    for app in open_apps(|w| w.life.is_settings()) {
-        app.close();
-    }
+    for app in open_apps(|w| w.life.is_settings()) { app.close(); }
 }
 
 /// Window `id`'s native handle, while it's open (always `None` on single-window `wasm32`).

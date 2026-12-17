@@ -437,7 +437,7 @@ impl App {
         } else {
             servers::runtime::bind(self, server)
         };
-        let is_settings = self.window.is_settings();
+        let is_settings = self.window.is_auxiliary();
         let mut doc = if is_settings { Default::default() } else { telemetry::startup("launch.window_doc", || restore::read_window(self)) };
         let explicit_session = arg("--session");
         if explicit_session.is_some() { doc.last_active_url = None; }

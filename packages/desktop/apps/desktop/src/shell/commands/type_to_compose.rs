@@ -40,7 +40,7 @@ pub(crate) fn restore_focus_on_window_return(s: &mut App, tx: &mut Tx) {
         || tx.focused().is_some()
         || tx.text_selection().is_some()
         || tx.virtual_document_selection().is_some()
-        || s.window.is_settings()
+        || s.window.is_auxiliary()
         || s.fixture_run.stage.is_some()
         || !crate::auto_focus_composer(tx)
         || !s.takes_stray_keys()
@@ -116,7 +116,7 @@ fn paste_target(s: &App) -> Option<String> {
 /// hides or blocks the composer. Intentionally allows the composer's own `SUGGEST` popover so
 /// async pastes while typing a mention or slash command still land.
 fn modal_or_narrow_blocks_composer(s: &App) -> bool {
-    if s.window.is_settings()
+    if s.window.is_auxiliary()
         || s.settings_open()
         || crate::servers::connect_screen::should_show(s)
         || !s.kernel.overlays.is_empty()

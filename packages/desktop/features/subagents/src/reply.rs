@@ -101,7 +101,7 @@ pub fn running_list<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> 
         let name = session_view::activity::events::agent_name(Some(&it.agent)).unwrap_or_default();
         let model = host.subagent_model(&it.session);
         let lead = crate::marks::subagent_lead(p, model.as_ref().and_then(|m| m.provider_icon), crate::marks::subagent_dot(host, p, &it.session).or(Some(p.info)));
-        let meta = crate::subagent_meta(host, &it.session);
+        let meta = crate::context::subagent_meta(host, &it.session);
         let ms = (it.started > 0).then(|| (now - it.started).max(0));
         let mut r = row().key(format!("sub-run-{}", it.session)).w_full().h(24.0).px(6.0).gap(6.0).center_y().child(lead);
         if !name.is_empty() {
@@ -109,7 +109,7 @@ pub fn running_list<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> 
         }
         r = r
             .child(text(it.label.clone()).key("label").font(BAR).color(p.muted).truncate_fade().grow(1.0).shrink().min_w(0.0))
-            .children(meta.map(|m| text(m).key("meta").font(crate::ELAPSED).color(p.faint)))
+            .children(meta.map(|m| text(m).key("meta").font(crate::ELAPSED).color(p.faint).single_line()))
             .children(ms.map(|ms| run_time(format!("sub-run-time-{}", it.session), ms, crate::ELAPSED, p.faint)));
         rows = rows.child(r);
     }

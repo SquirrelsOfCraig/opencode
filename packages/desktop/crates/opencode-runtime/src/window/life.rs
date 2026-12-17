@@ -15,6 +15,9 @@ pub enum Life {
     /// A dedicated popped-out Settings window (`opencode#67759`): excluded from `windowIds` and
     /// main-window counts, saves its own frame on close.
     Settings,
+    /// A dedicated popped-out Subagent Monitor window: excluded from `windowIds` and
+    /// main-window counts, saves its own frame on close.
+    SubagentMonitor,
     /// Its close runs; it leaves the list.
     Closing,
     /// Gone from the list.
@@ -55,7 +58,7 @@ impl Life {
             (Life::Torn, LifeEvent::Kept) => (Life::Open, LifeEffect::SaveIds),
             (Life::Torn, LifeEvent::Closing { .. }) | (Life::Open, LifeEvent::Closing { keep: false }) => (Life::Closing, LifeEffect::Forget),
             (Life::Open, LifeEvent::Closing { keep: true }) => (Life::Kept, LifeEffect::Keep),
-            (Life::Settings, LifeEvent::Closing { .. }) => (Life::Closing, LifeEffect::Keep),
+            (Life::Settings | Life::SubagentMonitor, LifeEvent::Closing { .. }) => (Life::Closing, LifeEffect::Keep),
             (Life::Closing, LifeEvent::Closed) => (Life::Closed, LifeEffect::None),
             (state, _) => (state, LifeEffect::None),
         }
@@ -76,5 +79,15 @@ impl Life {
     /// Whether this entry is the dedicated popped-out Settings window (`opencode#67759`).
     pub fn is_settings(self) -> bool {
         self == Life::Settings
+    }
+
+    /// Whether this entry is the dedicated popped-out Subagent Monitor window.
+    pub fn is_subagent_monitor(self) -> bool {
+        self == Life::SubagentMonitor
+    }
+
+    /// Whether this entry is a dedicated auxiliary window (Settings or Subagent Monitor).
+    pub fn is_auxiliary(self) -> bool {
+        matches!(self, Life::Settings | Life::SubagentMonitor)
     }
 }

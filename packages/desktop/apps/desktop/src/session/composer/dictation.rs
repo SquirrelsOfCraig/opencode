@@ -119,7 +119,7 @@ fn matched_dictate_chord(ev: &KeyEvent, tx: &Tx) -> Option<Chord> {
 #[cfg(not(target_arch = "wasm32"))]
 fn dock_visible(s: &App) -> bool {
     !s.plugins.window_blurred.get() && crate::plugin_host::services::app_meta::window_visible(s)
-        && !s.window.is_settings() && !s.settings_open()
+        && !s.window.is_auxiliary() && !s.settings_open()
         && !crate::servers::connect_screen::should_show(s)
         && (!s.narrow() || s.narrow_view() == crate::narrow::CONVERSATION)
         && !crate::plugin_host::services::ui::any_dialog_open(s)

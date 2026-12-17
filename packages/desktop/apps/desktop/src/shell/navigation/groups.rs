@@ -319,7 +319,7 @@ fn surface_active(s: &App) -> bool {
     s.shows_sidebar()
         && (*s.sidebar_open || s.peek_state().open())
         && !s.settings_open()
-        && !s.window.is_settings()
+        && !s.window.is_auxiliary()
         && !s.kernel.overlays.has_kind(opencode_kernel::OverlayKind::Dialog)
         && matches!(s.nav_surface(), NavSurface::Sessions | NavSurface::Tabs)
 }

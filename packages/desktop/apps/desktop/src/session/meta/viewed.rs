@@ -430,7 +430,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     let current = crate::servers::runtime::current();
     // The browser build gets no window focus events; its page is the window.
     // Settings covers the routed session, so leave it unread until Settings closes.
-    let focused = (cfg!(target_arch = "wasm32") || s.window.focused) && !s.settings_open() && !s.window.is_settings();
+    let focused = (cfg!(target_arch = "wasm32") || s.window.focused) && !s.settings_open() && !s.window.is_auxiliary();
     let ready = crate::session_menu::unread::ready(s);
     let (has_session, needs_step, unread) = {
         let session = match &*s.route {

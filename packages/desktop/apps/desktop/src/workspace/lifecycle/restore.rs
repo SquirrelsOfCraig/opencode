@@ -748,7 +748,7 @@ impl Feature<App> for RestoreFeature {
         builder.schedule(stage::REACT_SHELL, "restore.show_draft", |s, _, _| s.show_draft()).after("narrow.poll");
         builder.schedule(stage::PERSIST_FLUSH, "restore.persist", |s, now, tx| {
             if !s.persists() { return false; }
-            let is_settings = s.window.is_settings();
+            let is_settings = s.window.is_auxiliary();
             let mut changed = s.tell_storage_notice();
             if !is_settings && !s.kernel.slots.untracked(&RESTORE).hydrated() { changed |= s.hydrate_restore(); }
             changed |= crate::crash_notice::poll(s);

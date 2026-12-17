@@ -661,6 +661,7 @@ impl App {
         crate::subagents::jobs::reset(self);
         crate::subagents::jobs::list_all(self);
         crate::subagents::marks::reset(self);
+        crate::subagents::context::reset(self);
         let active_srv = crate::servers::runtime::active(self).clone();
         let open_id = match &*self.route {
             Route::Session { id, server } if *server == active_srv && !self.queue.starts.has(id) => Some(id.clone()),

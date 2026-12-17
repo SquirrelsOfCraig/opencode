@@ -220,7 +220,7 @@ impl Feature<App> for FindFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.find_preview")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    if s.window.is_settings()
+                    if s.window.is_auxiliary()
                         || s.settings_open()
                         || !matches!(*s.route, Route::Session { .. })
                         || !FindHost::timeline_visible(s)

@@ -24,6 +24,11 @@ pub(crate) static ACTIVITY_CLOCK: Slot<Option<i64>> = Slot::new();
 /// Per-server sessions whose latest live step failed or is waiting to retry over SSE, isolated
 /// from [`SHELLS`] so only the open activity panel subscribes to it.
 pub(crate) static SUBAGENT_FAILURES: Slot<SubagentFailures> = Slot::new();
+/// Per-server latest step context token counts for subagents, isolated from [`SHELLS`] so only
+/// the open activity panel and subagent running list subscribe to it.
+pub(crate) static SUBAGENT_CONTEXT: Slot<SubagentContext> = Slot::new();
+/// Per-window state for the dedicated Subagent Monitor window.
+pub(crate) static MONITOR_STATE: Slot<MonitorState> = Slot::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PollStamp {
@@ -290,6 +295,18 @@ impl SubagentsHost for App {
         Some(self.kernel.slots.get_mut(&SUBAGENT_FAILURES))
     }
 
+    fn subagent_context(&self, id: &str) -> Option<u64> {
+        self.kernel.slots.get(&SUBAGENT_CONTEXT).get(self.server_scope(), id)
+    }
+
+    fn subagent_context_untracked(&self) -> Option<&SubagentContext> {
+        Some(self.kernel.slots.untracked(&SUBAGENT_CONTEXT))
+    }
+
+    fn subagent_context_mut(&mut self) -> Option<&mut SubagentContext> {
+        Some(self.kernel.slots.get_mut(&SUBAGENT_CONTEXT))
+    }
+
     fn is_shell_console_open(&self, call: &session_view::tools::Call<'_>) -> bool {
         session_view::tools::console_open(self, call)
     }
@@ -401,6 +418,81 @@ impl SubagentsHost for App {
     fn set_activity_clock_sec(&mut self, second: i64) {
         *self.kernel.slots.get_mut(&ACTIVITY_CLOCK) = Some(second);
     }
+
+    fn can_open_subagent_monitor(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            !self.window.is_auxiliary() && self.persists() && !self.window.id.is_empty()
+        }
+    }
+
+    fn open_subagent_monitor(&mut self, _tx: &mut Tx) {
+        let _ = crate::windows::open_subagent_monitor_window(self);
+    }
+
+    fn monitor_state(&self) -> Option<&MonitorState> {
+        Some(self.kernel.slots.get(&MONITOR_STATE))
+    }
+
+    fn monitor_state_mut(&mut self) -> Option<&mut MonitorState> {
+        Some(self.kernel.slots.get_mut(&MONITOR_STATE))
+    }
+
+    fn monitor_transcript(&self, id: &str) -> Option<&Transcript> {
+        self.transcripts.get(id)
+    }
+
+    fn monitor_sessions(&self) -> &[SessionInfo] {
+        &self.sessions
+    }
+
+    fn open_monitored_subagent(&mut self, id: &str, tx: &mut Tx) {
+        if !crate::windows::open_session_in_main(id.to_owned()) {
+            self.open(id, tx);
+        }
+    }
+}
+
+/// Whether `poll_pages` should adopt `id`'s newest page into shared `App::transcripts` because a
+/// Subagent Monitor window is open and `id` is a subagent session.
+pub(crate) fn monitor_wants_transcript(s: &App, id: &str) -> bool {
+    crate::windows::any_subagent_monitor_open(s)
+        && s.session_untracked(id).is_some_and(|info| info.parent.is_some())
+}
+
+fn poll_monitor(s: &mut App, tx: &mut Tx) -> bool {
+    if !s.window.is_subagent_monitor() {
+        return false;
+    }
+    let filter = s.kernel.slots.untracked(&MONITOR_STATE).filter;
+    let targets = monitor::select_hydration_targets(s, filter);
+    let mut changed = false;
+    if s.kernel.slots.untracked(&MONITOR_STATE).hydrated != targets {
+        s.kernel.slots.get_mut(&MONITOR_STATE).hydrated = targets.clone();
+        changed = true;
+    }
+    for id in &targets {
+        if !rune::Tracked::untracked(&s.transcripts).contains_key(id.as_str())
+            && !s.is_prefetch_cached(id)
+        {
+            s.prefetch_page(id);
+        }
+    }
+    if monitor::any_running(s) {
+        let now_ms = *s.now_ms;
+        let sec = now_ms.div_euclid(1000);
+        if s.kernel.slots.untracked(&MONITOR_STATE).clock_sec != Some(sec) {
+            s.kernel.slots.get_mut(&MONITOR_STATE).clock_sec = Some(sec);
+            changed = true;
+        }
+        let rem_ms = (1000 - now_ms.rem_euclid(1000)).clamp(16, 1000) as u64;
+        tx.wake_after(std::time::Duration::from_millis(rem_ms));
+    }
+    changed
 }
 
 impl App {
@@ -507,6 +599,18 @@ impl Feature<App> for SubagentsFeature {
             .bind_id(Bind::Background.id())
             .when(|s| s.active_session_id().is_some_and(|id| !crate::background::blocking(s, id).is_empty())),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        builder.add_command(
+            CommandEntry::<App>::new(
+                "subagent.monitor",
+                "Open Subagent Monitor",
+                crate::commands::order::SUBAGENT_MONITOR,
+                |s, tx| {
+                    s.open_subagent_monitor(tx);
+                },
+            )
+            .when(|s| s.can_open_subagent_monitor()),
+        );
         builder.register_escape_layer(
             EscapeLayer::<App>::new(
                 "escape.child_session",
@@ -524,6 +628,8 @@ impl Feature<App> for SubagentsFeature {
         builder.register_slot(&WORKING_JOBS);
         builder.register_slot(&ACTIVITY_CLOCK);
         builder.register_slot(&SUBAGENT_FAILURES);
+        builder.register_slot(&SUBAGENT_CONTEXT);
+        builder.register_slot(&MONITOR_STATE);
         builder.register_slot(&POLL_STAMP);
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.subagents")
@@ -598,6 +704,9 @@ impl Feature<App> for SubagentsFeature {
             let after = resolve_poll_stamp(s, after_quick, Some(cur));
             s.kernel.slots.untracked(&POLL_STAMP).0.set(Some(after));
             changed
+        });
+        builder.schedule(crate::tick::stage::DERIVE_TIMELINE, "subagents.monitor", |s, _now, tx| {
+            poll_monitor(s, tx)
         });
     }
 }

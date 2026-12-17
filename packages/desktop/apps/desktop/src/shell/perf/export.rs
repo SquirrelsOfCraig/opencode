@@ -181,6 +181,7 @@ fn build_meta(app: &App, slot: &WindowPerf) -> ExportMeta {
     let window_kind = match app.window.kind {
         crate::windows::Kind::Main => "main",
         crate::windows::Kind::Settings => "settings",
+        crate::windows::Kind::SubagentMonitor => "subagent_monitor",
     };
     let plugins = rune::Tracked::untracked(&app.plugins);
     let theme = if plugins.dark.get() { "dark" } else { "light" };

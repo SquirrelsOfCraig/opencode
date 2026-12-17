@@ -8,7 +8,7 @@ impl crate::App {
     /// Home is still the persisted fallback for an empty window. Resolve it after
     /// restore and first-launch onboarding have had a chance to choose a tab.
     pub(crate) fn resolve_landing(&mut self, tx: &mut rune::Tx) -> bool {
-        if *self.route != Route::Home || self.settings_open() || self.window.is_settings()
+        if *self.route != Route::Home || self.settings_open() || self.window.is_auxiliary()
             || self.opening.is_some() || crate::launch::waiting(self)
             || (crate::launch::onboarding::eligible_for_onboarding(self) && crate::launch::onboarding::is_pending())
         {

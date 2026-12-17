@@ -126,6 +126,7 @@ fn build_meta_json(app: &App, viewport: [u32; 2], dark: bool, running_plugins: u
     let window_kind = match app.window.kind {
         crate::windows::Kind::Main => "main",
         crate::windows::Kind::Settings => "settings",
+        crate::windows::Kind::SubagentMonitor => "subagent_monitor",
     };
     let display_hz = app
         .kernel

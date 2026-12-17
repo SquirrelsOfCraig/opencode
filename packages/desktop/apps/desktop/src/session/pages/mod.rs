@@ -760,7 +760,10 @@ impl crate::App {
         if !page.history && !stale_cache {
             self.transcript_edits.clear_gap_anchor(id);
             crate::reconnect::page_in(self, id);
-            if page.epoch == cur_epoch { crate::subagents::marks::note_transcript(self, id); }
+            if page.epoch == cur_epoch {
+                crate::subagents::marks::note_transcript(self, id);
+                crate::subagents::context::note_transcript(self, id);
+            }
         }
         self.settle_inbox(id, &delivered);
         let active_srv = crate::servers::runtime::active(self).clone();

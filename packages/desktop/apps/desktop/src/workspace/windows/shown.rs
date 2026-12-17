@@ -29,6 +29,9 @@ pub fn sync_shown(s: &App) {
     let mut h = DefaultHasher::new();
     rune::Tracked::version(&s.tabs).hash(&mut h);
     rune::Tracked::version(&s.route).hash(&mut h);
+    if s.window.is_subagent_monitor() {
+        s.kernel.slots.version(&crate::subagents::MONITOR_STATE).hash(&mut h);
+    }
     desired.as_str().hash(&mut h);
     checked_out.as_str().hash(&mut h);
     let stamp = h.finish().max(1);
@@ -69,6 +72,15 @@ pub fn sync_shown(s: &App) {
             push_server(&mut w.servers, server);
             if !w.shown.iter().any(|(srv, sid)| srv == server && sid == id) {
                 w.shown.push((server.clone(), id.clone()));
+            }
+        }
+        if s.window.is_subagent_monitor()
+            && let Some(mon) = s.kernel.slots.try_untracked(&crate::subagents::MONITOR_STATE)
+        {
+            for id in &mon.hydrated {
+                if !w.shown.iter().any(|(srv, sid)| srv == checked_out && sid == id) {
+                    w.shown.push((checked_out.clone(), id.clone()));
+                }
             }
         }
     });
