@@ -228,17 +228,25 @@ fn collect_multi_thought_parts<'a>(
     steps: &'a [Step<'a>],
     live: bool,
     thinking: bool,
-) -> (bool, Option<i64>, Vec<ThoughtPart<'a>>) {
+) -> (bool, Option<i64>, Option<u64>, Vec<ThoughtPart<'a>>) {
     let mut any_unfinished = false;
     let mut sum: Option<i64> = Some(0);
+    let mut tok_sum = 0u64;
+    let mut prev_msg = "";
     let mut collected = Vec::with_capacity(steps.len());
     for st in steps {
         match st {
-            Step::Thought { body, took_ms, .. } => {
+            Step::Thought { msg: step_msg, body, took_ms, tokens, .. } => {
                 if took_ms.is_none() {
                     any_unfinished = true;
                 }
                 sum = sum.zip(*took_ms).map(|(acc, ms)| acc + ms);
+                if *step_msg != prev_msg {
+                    prev_msg = step_msg;
+                    if let Some(t) = tokens {
+                        tok_sum = tok_sum.saturating_add(*t);
+                    }
+                }
                 collected.push(ThoughtPart {
                     body,
                     streaming: live && took_ms.is_none(),
@@ -249,7 +257,7 @@ fn collect_multi_thought_parts<'a>(
             }
         }
     }
-    (thinking || (live && any_unfinished), sum, collected)
+    (thinking || (live && any_unfinished), sum, (tok_sum > 0).then_some(tok_sum), collected)
 }
 
 /// Thoughts one after another (`ThoughtRow`, anomalyco/opencode#66349): "Thought" and how long
@@ -287,33 +295,9 @@ pub(super) fn thoughts_in_row<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], s
         single_part = [ThoughtPart { body: first_body, streaming: live && first_took.is_none() }];
         (thinking || (live && first_took.is_none()), *first_took, *first_tokens, &single_part)
     } else {
-        let mut any_unfinished = false;
-        let mut sum: Option<i64> = Some(0);
-        let mut tok_sum = 0u64;
-        let mut prev_msg = "";
-        let mut collected = Vec::with_capacity(steps.len());
-        for st in steps {
-            match st {
-                Step::Thought { msg: step_msg, body, took_ms, tokens, .. } => {
-                    if took_ms.is_none() {
-                        any_unfinished = true;
-                    }
-                    sum = sum.zip(*took_ms).map(|(acc, ms)| acc + ms);
-                    if *step_msg != prev_msg {
-                        prev_msg = step_msg;
-                        if let Some(t) = tokens {
-                            tok_sum = tok_sum.saturating_add(*t);
-                        }
-                    }
-                    collected.push(ThoughtPart { body, streaming: live && took_ms.is_none() });
-                }
-                _ => {
-                    sum = None;
-                }
-            }
-        }
+        let (t, sum, tok, collected) = collect_multi_thought_parts(steps, live, thinking);
         many_parts = collected;
-        (thinking || (live && any_unfinished), sum, (tok_sum > 0).then_some(tok_sum), &many_parts)
+        (t, sum, tok, &many_parts)
     };
     let took_ms = took.filter(|_| !thinking);
     let tokens = total_tokens.filter(|_| !thinking);
