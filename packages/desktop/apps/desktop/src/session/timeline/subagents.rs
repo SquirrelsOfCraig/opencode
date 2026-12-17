@@ -275,6 +275,12 @@ impl SubagentsHost for App {
         Some(SubagentModel { provider, provider_icon, name, variant })
     }
 
+    fn subagent_context_limit(&self, id: &str) -> Option<u64> {
+        let m = session_view::TimelineHost::subagent_model_ref(self, id)?;
+        let key = format!("{}:{}", m.provider, m.id);
+        self.composer_ext.pickers.catalog.limits.get(&key).map(|&l| l as u64).filter(|&l| l > 0)
+    }
+
     fn subagent_waiting(&self, id: &str) -> bool {
         session_view::TimelineHost::subagent_waiting(self, id)
     }
@@ -458,10 +464,10 @@ impl SubagentsHost for App {
 }
 
 /// Whether `poll_pages` should adopt `id`'s newest page into shared `App::transcripts` because a
-/// Subagent Monitor window is open and `id` is a subagent session.
+/// Subagent Monitor window is open and `id` is a non-archived session.
 pub(crate) fn monitor_wants_transcript(s: &App, id: &str) -> bool {
     crate::windows::any_subagent_monitor_open(s)
-        && s.session_untracked(id).is_some_and(|info| info.parent.is_some())
+        && s.session_untracked(id).is_some_and(|info| info.archived().is_none())
 }
 
 fn poll_monitor(s: &mut App, tx: &mut Tx) -> bool {

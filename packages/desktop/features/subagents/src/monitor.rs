@@ -50,9 +50,10 @@ pub struct MonitorState {
     pub overlay: overlay::OverlayState,
 }
 
-/// One subagent entry sorted for display in the monitor grid.
+/// One session entry (main chat or subagent) sorted for display in the monitor grid.
 pub(super) struct Entry<'a> {
     pub(super) info: &'a SessionInfo,
+    is_main: bool,
     running: bool,
     started: i64,
     sort_ms: i64,
@@ -69,11 +70,11 @@ pub fn select_hydration_targets(host: &dyn SubagentsHost, filter: MonitorFilter)
         .collect()
 }
 
-/// Whether any subagent shown in the monitor is currently running (drives the 1 Hz elapsed clock).
+/// Whether any session shown in the monitor is currently running (drives the 1 Hz elapsed clock).
 pub fn any_running(host: &dyn SubagentsHost) -> bool {
     host.sessions()
         .iter()
-        .any(|s| s.parent.is_some() && s.archived().is_none() && is_running(host, &s.id))
+        .any(|s| s.archived().is_none() && (host.running_sessions().contains(s.id.as_str()) || (s.parent.is_some() && is_running(host, &s.id))))
 }
 
 fn is_running(host: &dyn SubagentsHost, id: &str) -> bool {
@@ -81,8 +82,8 @@ fn is_running(host: &dyn SubagentsHost, id: &str) -> bool {
 }
 
 pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFilter) -> Vec<Entry<'a>> {
-    let mut entries: Vec<Entry<'a>> = host
-        .monitor_sessions()
+    let all = host.monitor_sessions();
+    let mut entries: Vec<Entry<'a>> = all
         .iter()
         .filter(|s| s.parent.is_some() && s.archived().is_none())
         .filter_map(|info| {
@@ -96,13 +97,40 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
             } else {
                 info.updated.max(info.created)
             };
-            Some(Entry { info, running, started, sort_ms })
+            Some(Entry { info, is_main: false, running, started, sort_ms })
         })
         .collect();
-    // Running subagents always come first, then newest activity first; tie-break on ID.
+
+    // Include the primary main (root) chat: any root that is running or owns a running subagent,
+    // or else the single most recently active root session.
+    let mut added_main = false;
+    for info in all.iter().filter(|s| s.parent.is_none() && s.archived().is_none()) {
+        let self_running = host.running_sessions().contains(info.id.as_str());
+        let subtree_active = crate::subtree_running(host, &info.id);
+        if self_running || subtree_active {
+            let started = host.run_started(&info.id, None);
+            let sort_ms = started.max(info.updated).max(info.created);
+            entries.push(Entry { info, is_main: true, running: self_running, started, sort_ms });
+            added_main = true;
+        }
+    }
+    if !added_main && filter == MonitorFilter::All {
+        if let Some(info) = all
+            .iter()
+            .filter(|s| s.parent.is_none() && s.archived().is_none())
+            .max_by_key(|s| s.updated.max(s.created))
+        {
+            let started = host.run_started(&info.id, None);
+            let sort_ms = info.updated.max(info.created);
+            entries.push(Entry { info, is_main: true, running: false, started, sort_ms });
+        }
+    }
+
+    // Main chat(s) pinned first, then running subagents, then newest activity; tie-break on ID.
     entries.sort_unstable_by(|a, b| {
-        b.running
-            .cmp(&a.running)
+        b.is_main
+            .cmp(&a.is_main)
+            .then_with(|| b.running.cmp(&a.running))
             .then_with(|| b.sort_ms.cmp(&a.sort_ms))
             .then_with(|| a.info.id.as_str().cmp(b.info.id.as_str()))
     });
@@ -118,7 +146,10 @@ pub fn view<H: SubagentsHost + 'static>(host: &H, p: &Pal, width: f32) -> El {
     let running_count = all_entries.iter().filter(|e| e.running).count();
     let visible: Vec<Entry<'_>> = match filter {
         MonitorFilter::All => all_entries,
-        MonitorFilter::Active => all_entries.into_iter().filter(|e| e.running).collect(),
+        MonitorFilter::Active => all_entries
+            .into_iter()
+            .filter(|e| e.running || (e.is_main && crate::subtree_running(host, &e.info.id)))
+            .collect(),
     };
 
     let header = build_header::<H>(p, filter, running_count, total_count);
@@ -363,9 +394,13 @@ fn build_card<H: SubagentsHost + 'static>(
     let (badge_label, badge_color) = status_badge(host, p, entry, preview.as_ref());
     let ctx_label = subagent_ctx_label(host, entry.info, transcript);
     let elapsed_label = format_elapsed(entry, clock_ms);
-    let agent_name = session_view::activity::events::agent_name(Some(entry.info.agent.as_ref()));
+    let agent_name = if entry.is_main {
+        Some("Main".to_owned())
+    } else {
+        session_view::activity::events::agent_name(Some(entry.info.agent.as_ref()))
+    };
     let title = if entry.info.title.trim().is_empty() {
-        "Subagent"
+        if entry.is_main { "Main session" } else { "Subagent" }
     } else {
         entry.info.title.as_ref()
     };
@@ -743,7 +778,17 @@ fn subagent_ctx_label(
     let ctx = transcript
         .and_then(|t| context::messages_context(&t.messages, info.revert()))
         .or(live_ctx);
-    ctx.map(|c| format!("{} ctx", session_view::compaction::compact(c)))
+    let max_ctx = host.subagent_context_limit(&info.id);
+    match (ctx, max_ctx) {
+        (Some(c), Some(m)) => Some(format!(
+            "{}/{} ctx",
+            session_view::compaction::compact(c),
+            session_view::compaction::compact(m)
+        )),
+        (Some(c), None) => Some(format!("{} ctx", session_view::compaction::compact(c))),
+        (None, Some(m)) => Some(format!("0/{} ctx", session_view::compaction::compact(m))),
+        (None, None) => None,
+    }
 }
 
 fn format_elapsed(entry: &Entry<'_>, clock_ms: i64) -> Option<String> {

@@ -157,6 +157,10 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn subagent_model(&self, _id: &str) -> Option<SubagentModel> {
         None
     }
+    /// Context window limit for subagent `id`'s model, when known from the catalog.
+    fn subagent_context_limit(&self, _id: &str) -> Option<u64> {
+        None
+    }
     /// Whether subagent `id`, or a session below it, waits on a permission or question.
     fn subagent_waiting(&self, _id: &str) -> bool {
         false
