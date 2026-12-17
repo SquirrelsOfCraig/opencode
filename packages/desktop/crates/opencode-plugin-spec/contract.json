@@ -1273,7 +1273,8 @@
       { "name": "updated", "type": "number?", "doc": "When it last changed, in milliseconds since the Unix epoch." },
       { "name": "messages", "type": "integer?", "doc": "How many messages the app holds for it. `null | undefined` before it has read them." },
       { "name": "lastErrorStatus", "type": "integer?", "since": "1.5", "doc": "The HTTP status code of the session's last assistant message failure, when it failed with one (such as 402 or 429)." },
-      { "name": "status", "type": "SessionStatus?", "since": "1.15", "doc": "Detailed session state distinguishing `waiting-permission`, `waiting-question`, `busy`, `error`, and `idle`." }
+      { "name": "status", "type": "SessionStatus?", "since": "1.15", "doc": "Detailed session state distinguishing `waiting-permission`, `waiting-question`, `busy`, `error`, and `idle`." },
+      { "name": "maxContextTokens", "type": "integer?", "since": "1.21", "doc": "Optional per-session context window budget from `metadata.maxContextTokens`, in tokens." }
     ] },
     { "name": "ModelInfo", "kind": "record", "rust": true, "doc": "A model as the server's catalog names it.", "fields": [
       { "name": "providerName", "type": "string?", "doc": "The provider's name. `null | undefined` when the catalog does not list the provider." },

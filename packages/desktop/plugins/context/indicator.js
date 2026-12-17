@@ -6,12 +6,20 @@ const ui = require("@opencode/ui");
 
 const indicator = {};
 
+function effectiveLimit(modelLimit, agentLimit) {
+    const m = modelLimit != null && modelLimit > 0 ? modelLimit : null;
+    const a = agentLimit != null && agentLimit > 0 ? agentLimit : null;
+    if (m != null && a != null) return Math.min(m, a);
+    return m ?? a;
+}
+
 indicator.usage = function (env, s, unmeasured) {
     const u = s.usage;
     const total = u ? u.input + u.output + u.reasoning + u.cacheRead + u.cacheWrite : unmeasured ? null : 0;
     let percent = null;
-    if (u && s.usageProviderId && s.usageModelId) {
-        const limit = env.Models.Get(s.usageProviderId, s.usageModelId).contextLimit;
+    if (u) {
+        const modelLimit = s.usageProviderId && s.usageModelId ? env.Models.Get(s.usageProviderId, s.usageModelId).contextLimit : null;
+        const limit = effectiveLimit(modelLimit, s.maxContextTokens);
         if (limit != null && limit > 0) {
             percent = Math.round((total / limit) * 100);
         }

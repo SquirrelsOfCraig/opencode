@@ -340,6 +340,7 @@ pub(super) fn session_version_with(
             info.model.as_deref().map_or("", |m| m.id.as_str()),
             info.model.as_deref().map_or("", |m| m.variant.as_str()),
             &info.agent,
+            info.max_context_tokens(),
             proj_id,
             app.held(id),
         ),
@@ -511,6 +512,7 @@ fn build_session(app: &App, id: &str) -> Option<spec::Session> {
         messages: t.map(|t| t.total_message_count() as i64),
         last_error_status: err_status.map(i64::from),
         status,
+        max_context_tokens: info.max_context_tokens().and_then(|n| i64::try_from(n).ok()),
     })
 }
 

@@ -147,7 +147,8 @@ function computeReconcile(measured, estTotal) {
     return { reconcile: { kind: "mismatch", overPct }, scale: 0, unattributedTok: 0 };
 }
 
-// Resolves context limit with a host `Models.Get` call only when the server omitted `win.limit`.
+// Resolves context limit with a host `Models.Get` call only when the server omitted `win.limit`,
+// clamping any model catalog fallback by the session's `maxContextTokens` budget when present.
 // Called on every `load()` before checking the snapshot cache so `Dep::Model` stays registered.
 function resolveLimit(win, session, models) {
     const srvLimit = win ? num(win.limit, 0) : 0;
@@ -155,7 +156,10 @@ function resolveLimit(win, session, models) {
     const provider = (win && win.model && win.model.providerID) || (session && (session.usageProviderId || session.providerId)) || null;
     const modelId = (win && win.model && win.model.id) || (session && (session.usageModelId || session.modelId)) || null;
     const catalog = provider && modelId ? models.Get(provider, modelId) : null;
-    return catalog && catalog.contextLimit > 0 ? catalog.contextLimit : null;
+    const modelLimit = catalog && catalog.contextLimit > 0 ? catalog.contextLimit : null;
+    const agentLimit = session && num(session.maxContextTokens, 0) > 0 ? session.maxContextTokens : null;
+    if (modelLimit != null && agentLimit != null) return Math.min(modelLimit, agentLimit);
+    return modelLimit ?? agentLimit;
 }
 
 function computeContentSig(o, limit, compactionTrigger, reconcile, unattributedTok, buckets) {
@@ -498,7 +502,8 @@ function cachedEmptySnapshot(sid, source, note, session, models) {
 
 function load(env, dbStates, sid, session) {
     touchDbSession(dbStates, sid);
-    const key = `${sid}:${session ? session.messagesVersion : 0}`;
+    const maxCtx = session && num(session.maxContextTokens, 0) > 0 ? session.maxContextTokens : 0;
+    const key = `${sid}:${session ? session.messagesVersion : 0}:${maxCtx}`;
     const busy = !!(session && session.busy);
     const usageSig = usageSigOf(session);
     const cur = dbStates[sid];

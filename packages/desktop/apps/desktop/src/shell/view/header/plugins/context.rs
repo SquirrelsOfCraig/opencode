@@ -99,16 +99,22 @@ fn context_usage(s: &App, info: &SessionInfo, t: Option<&Transcript>) -> Context
                 .saturating_add(k.reasoning)
                 .saturating_add(k.cache_read)
                 .saturating_add(k.cache_write);
-            let percent = match (usage_provider_id, usage_model_id) {
+            let model_limit = match (usage_provider_id, usage_model_id) {
                 (Some(prov), Some(model)) => {
                     with_colon_key(prov, model, |key| catalog.limits.get(key).copied())
                         .filter(|&limit| limit > 0)
-                        .map(|limit| {
-                            ((total as f64 / limit as f64) * 100.0).round().clamp(0.0, 100.0) as u32
-                        })
                 }
                 _ => None,
             };
+            let limit = match (model_limit, info.max_context_tokens()) {
+                (Some(m), Some(a)) => Some(m.min(a)),
+                (Some(m), None) => Some(m),
+                (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            let percent = limit.map(|limit| {
+                ((total as f64 / limit as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+            });
             MeterReading::Measured { total, percent }
         }
     };

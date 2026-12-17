@@ -6100,6 +6100,11 @@ interface Session {
      * @since 1.15
      */
     status?: SessionStatus;
+    /**
+     * Optional per-session context window budget from `metadata.maxContextTokens`, in tokens.
+     * @since 1.21
+     */
+    maxContextTokens?: number;
 }
 
 /** A model as the server's catalog names it. */

@@ -172,6 +172,7 @@ pub mod session {
     pub const KEY_MESSAGES: Key = Key::new("messages");
     pub const KEY_LAST_ERROR_STATUS: Key = Key::new("lastErrorStatus");
     pub const KEY_STATUS: Key = Key::new("status");
+    pub const KEY_MAX_CONTEXT_TOKENS: Key = Key::new("maxContextTokens");
 }
 
 impl EncodeVal for spec::Session {
@@ -201,7 +202,8 @@ impl EncodeVal for spec::Session {
         let v_messages = self.messages.map(|v| v.encode_val(ctx));
         let v_last_error_status = self.last_error_status.map(|v| v.encode_val(ctx));
         let v_status = self.status.map(|v| v.encode_val(ctx));
-        record(ctx, 25, |out| {
+        let v_max_context_tokens = self.max_context_tokens.map(|v| v.encode_val(ctx));
+        record(ctx, 26, |out| {
             out.key_val(session::KEY_ID, v_id);
             out.key_val(session::KEY_SERVER_ID, v_server_id);
             out.key_val(session::KEY_DIRECTORY, v_directory);
@@ -227,6 +229,7 @@ impl EncodeVal for spec::Session {
             if let Some(v) = v_messages { out.key_val(session::KEY_MESSAGES, v); }
             if let Some(v) = v_last_error_status { out.key_val(session::KEY_LAST_ERROR_STATUS, v); }
             if let Some(v) = v_status { out.key_val(session::KEY_STATUS, v); }
+            if let Some(v) = v_max_context_tokens { out.key_val(session::KEY_MAX_CONTEXT_TOKENS, v); }
         })
     }
 }

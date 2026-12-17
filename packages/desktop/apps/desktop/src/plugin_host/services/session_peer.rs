@@ -260,6 +260,7 @@ fn peer_session_record(
         model.map_or("", |m| m.id.as_str()),
         model.map_or("", |m| m.variant.as_str()),
         &info.agent,
+        info.max_context_tokens(),
     ));
     TypedVal::snapshot(ctx, &format!("session:{}:{}", server_id(key), info.id), version, || {
         let has_model = model.is_some_and(|m| !m.id.is_empty());
@@ -281,6 +282,7 @@ fn peer_session_record(
             updated: Some(info.updated as f64),
             messages: messages.map(|m| m as i64),
             status: Some(status),
+            max_context_tokens: info.max_context_tokens().and_then(|n| i64::try_from(n).ok()),
             ..Default::default()
         })
     })

@@ -3024,6 +3024,7 @@ A session as the app holds it.
 | `messages` | `number \| undefined` | How many messages the app holds for it. `null \| undefined` before it has read them. |
 | `lastErrorStatus` | `number \| undefined` | The HTTP status code of the session's last assistant message failure, when it failed with one (such as 402 or 429). Since 1.5. |
 | `status` | `SessionStatus \| undefined` | Detailed session state distinguishing `waiting-permission`, `waiting-question`, `busy`, `error`, and `idle`. Since 1.15. |
+| `maxContextTokens` | `number \| undefined` | Optional per-session context window budget from `metadata.maxContextTokens`, in tokens. Since 1.21. |
 
 ### ModelInfo
 
