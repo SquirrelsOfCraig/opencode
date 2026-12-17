@@ -492,6 +492,20 @@ fn poll_monitor(s: &mut App, tx: &mut Tx) -> bool {
         let rem_ms = (1000 - now_ms.rem_euclid(1000)).clamp(16, 1000) as u64;
         tx.wake_after(std::time::Duration::from_millis(rem_ms));
     }
+    let overlay_snap = monitor::overlay::scan(s, filter, *s.now_ms, s.software_decorative_reduced());
+    let overlay_fx = match monitor::overlay::skip_step(&s.kernel.slots.untracked(&MONITOR_STATE).overlay, &overlay_snap) {
+        Some(fx) => fx,
+        None => monitor::overlay::step(
+            &mut s.kernel.slots.get_mut(&MONITOR_STATE).overlay,
+            monitor::overlay::OverlayEvent::Sync(overlay_snap),
+        ),
+    };
+    if overlay_fx.changed {
+        changed = true;
+    }
+    if let Some(ms) = overlay_fx.wake_after_ms {
+        tx.wake_after(std::time::Duration::from_millis(ms));
+    }
     changed
 }
 

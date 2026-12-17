@@ -2,12 +2,16 @@
 //! previews (status, context tokens, elapsed timer, recent tool calls, reasoning snippet, and
 //! tail assistant text) across running and recently completed subagents.
 
-use opencode_kit::model::{Message, Part, SessionInfo, ToolStatus, Transcript};
+pub mod overlay;
+mod preview;
+
+use opencode_kit::model::{SessionInfo, ToolStatus, Transcript};
 use rune::{Color, El, TextStyle, Tx, col, el, row, text};
 use session_view::focus::FocusExt;
 use session_view::palette::{Elevate as _, Pal};
 use session_view::style::{INSTANT, UI, activity_ring_sized, activity_ring_static};
 
+use self::preview::{IncomingMessage, StreamPreview, ToolKind, ToolPreview, extract_preview};
 use crate::{ELAPSED, SubagentsHost, context, elapsed};
 
 /// Maximum number of subagent sessions automatically hydrated into `App::transcripts` while the
@@ -16,13 +20,6 @@ pub const MAX_HYDRATED: usize = 16;
 
 /// Maximum number of cards rendered in the monitor grid.
 const MAX_CARDS: usize = 36;
-
-/// Tail lines shown for assistant response text inside a card preview.
-const TEXT_TAIL_LINES: usize = 9;
-/// Tail lines shown for reasoning snippet inside a card preview.
-const REASONING_TAIL_LINES: usize = 3;
-/// Maximum recent tool calls shown per card.
-const MAX_RECENT_TOOLS: usize = 3;
 
 const HEADER_TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0);
 const CARD_TITLE: TextStyle = TextStyle::new(13.0, 550.0).lh(18.0);
@@ -49,30 +46,16 @@ pub struct MonitorState {
     pub hydrated: Vec<String>,
     /// Dedicated 1 Hz whole-second clock for elapsed timers in the monitor window.
     pub clock_sec: Option<i64>,
+    /// Live animated overlay state for `send_message` packets and `wait_agent` links.
+    pub overlay: overlay::OverlayState,
 }
 
 /// One subagent entry sorted for display in the monitor grid.
-struct Entry<'a> {
-    info: &'a SessionInfo,
+pub(super) struct Entry<'a> {
+    pub(super) info: &'a SessionInfo,
     running: bool,
     started: i64,
     sort_ms: i64,
-}
-
-/// Snapshot of the latest stream activity extracted from a subagent's `Transcript`.
-struct StreamPreview<'a> {
-    tools: Vec<ToolPreview>,
-    reasoning: Option<String>,
-    reasoning_active: bool,
-    text: Option<String>,
-    has_messages: bool,
-    _marker: std::marker::PhantomData<&'a ()>,
-}
-
-struct ToolPreview {
-    name: String,
-    title: String,
-    status: ToolStatus,
 }
 
 /// Selects up to `MAX_HYDRATED` subagent IDs to hydrate into `App::transcripts` while the monitor
@@ -97,7 +80,7 @@ fn is_running(host: &dyn SubagentsHost, id: &str) -> bool {
     host.running_sessions().contains(id) || crate::subtree_running(host, id)
 }
 
-fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFilter) -> Vec<Entry<'a>> {
+pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFilter) -> Vec<Entry<'a>> {
     let mut entries: Vec<Entry<'a>> = host
         .monitor_sessions()
         .iter()
@@ -365,7 +348,7 @@ fn build_card_grid<H: SubagentsHost + 'static>(
         }
         grid = grid.child(r);
     }
-    grid
+    grid.children(overlay::build_overlay(host, p))
 }
 
 fn build_card<H: SubagentsHost + 'static>(
@@ -376,7 +359,7 @@ fn build_card<H: SubagentsHost + 'static>(
 ) -> El {
     let id = entry.info.id.as_str();
     let transcript = host.monitor_transcript(id);
-    let preview = transcript.map(extract_preview);
+    let preview = transcript.map(|t| extract_preview(host, t));
     let (badge_label, badge_color) = status_badge(host, p, entry, preview.as_ref());
     let ctx_label = subagent_ctx_label(host, entry.info, transcript);
     let elapsed_label = format_elapsed(entry, clock_ms);
@@ -388,7 +371,12 @@ fn build_card<H: SubagentsHost + 'static>(
     };
 
     let sw_quiet = host.software_decorative_reduced();
-    let status_indicator = if entry.running && !host.subagent_failed(id) && !host.subagent_waiting(id) {
+    let waiting_on_agent = entry.running && preview.as_ref().is_some_and(|pr| pr.waiting_on.is_some());
+    let status_indicator = if entry.running
+        && !host.subagent_failed(id)
+        && !host.subagent_waiting(id)
+        && !waiting_on_agent
+    {
         if sw_quiet {
             activity_ring_static(p, 12.0)
         } else {
@@ -472,7 +460,7 @@ fn build_card<H: SubagentsHost + 'static>(
         })
 }
 
-fn build_card_body(p: &Pal, preview: Option<&StreamPreview<'_>>, running: bool) -> El {
+fn build_card_body(p: &Pal, preview: Option<&StreamPreview>, running: bool) -> El {
     let mut well = col()
         .key("card-body")
         .w_full()
@@ -494,7 +482,11 @@ fn build_card_body(p: &Pal, preview: Option<&StreamPreview<'_>>, running: bool) 
         );
     };
 
-    let has_content = !prev.tools.is_empty() || prev.reasoning.is_some() || prev.text.is_some();
+    let has_content = prev.waiting_on.is_some()
+        || prev.incoming_message.is_some()
+        || !prev.tools.is_empty()
+        || prev.reasoning.is_some()
+        || prev.text.is_some();
     if !has_content {
         let msg = if running {
             "Waiting for output\u{2026}"
@@ -512,37 +504,18 @@ fn build_card_body(p: &Pal, preview: Option<&StreamPreview<'_>>, running: bool) 
         );
     }
 
+    if let Some(target) = &prev.waiting_on {
+        well = well.child(build_waiting_banner(p, target));
+    }
+
+    if let Some(msg) = &prev.incoming_message {
+        well = well.child(build_incoming_message_row(p, msg));
+    }
+
     if !prev.tools.is_empty() {
         let mut tools_col = col().key("tools").w_full().gap(3.0);
         for (idx, tool) in prev.tools.iter().enumerate() {
-            let dot_color = match tool.status {
-                ToolStatus::Running => p.accent,
-                ToolStatus::Pending => p.faint,
-                ToolStatus::Completed => p.success,
-                ToolStatus::Error => p.danger,
-            };
-            let label = if tool.title.is_empty() {
-                tool.name.clone()
-            } else {
-                format!("{}: {}", tool.name, tool.title)
-            };
-            tools_col = tools_col.child(
-                row()
-                    .key(format!("tool-{idx}"))
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(status_dot(dot_color, 5.0))
-                    .child(
-                        text(label)
-                            .font(TOOL_TEXT)
-                            .color(if tool.status == ToolStatus::Error { p.danger } else { p.muted })
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    ),
-            );
+            tools_col = tools_col.child(build_tool_row(p, idx, tool));
         }
         well = well.child(tools_col);
     }
@@ -582,6 +555,144 @@ fn build_card_body(p: &Pal, preview: Option<&StreamPreview<'_>>, running: bool) 
     well
 }
 
+fn build_waiting_banner(p: &Pal, target: &str) -> El {
+    row()
+        .key("waiting-banner")
+        .w_full()
+        .h(22.0)
+        .px(7.0)
+        .gap(6.0)
+        .center_y()
+        .radius(5.0)
+        .fill(p.warning.alpha(0.14))
+        .border(0.5, p.warning.alpha(0.32))
+        .child(status_dot(p.warning, 6.0))
+        .child(
+            text(format!("Waiting on {target}"))
+                .dir(rune::Direction::Auto)
+                .font(BADGE_STYLE)
+                .color(p.warning)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+fn build_incoming_message_row(p: &Pal, msg: &IncomingMessage) -> El {
+    let summary = if msg.body.is_empty() {
+        format!("From {}", msg.sender)
+    } else {
+        format!("From {}: {}", msg.sender, msg.body)
+    };
+    row()
+        .key("incoming-msg")
+        .w_full()
+        .h(20.0)
+        .px(6.0)
+        .gap(5.0)
+        .center_y()
+        .radius(4.0)
+        .fill(p.info.alpha(0.10))
+        .child(status_dot(p.info, 5.0))
+        .child(
+            text(summary)
+                .dir(rune::Direction::Auto)
+                .font(TOOL_TEXT)
+                .color(p.text)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+fn build_tool_row(p: &Pal, idx: usize, tool: &ToolPreview) -> El {
+    let dot_color = match tool.status {
+        ToolStatus::Running => p.accent,
+        ToolStatus::Pending => p.faint,
+        ToolStatus::Completed => p.success,
+        ToolStatus::Error => p.danger,
+    };
+    match &tool.kind {
+        ToolKind::SendMessage { target, message } => {
+            let verb = match tool.status {
+                ToolStatus::Pending | ToolStatus::Running => "Sending",
+                ToolStatus::Completed => "Sent",
+                ToolStatus::Error => "Send failed",
+            };
+            let label = if message.is_empty() {
+                format!("{verb} \u{2192} {target}")
+            } else {
+                format!("{verb} \u{2192} {target}: {message}")
+            };
+            let (tint, accent) = if tool.status == ToolStatus::Error {
+                (p.danger.alpha(0.10), p.danger)
+            } else {
+                (p.accent.alpha(0.10), p.accent)
+            };
+            row()
+                .key(format!("tool-{idx}"))
+                .w_full()
+                .h(20.0)
+                .px(6.0)
+                .gap(5.0)
+                .center_y()
+                .radius(4.0)
+                .fill(tint)
+                .child(status_dot(accent, 5.0))
+                .child(
+                    text(label)
+                        .dir(rune::Direction::Auto)
+                        .font(TOOL_TEXT)
+                        .color(if tool.status == ToolStatus::Error { p.danger } else { p.text })
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+        }
+        ToolKind::WaitAgent { target } => row()
+            .key(format!("tool-{idx}"))
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(status_dot(dot_color, 5.0))
+            .child(
+                text(format!("wait_agent \u{2192} {target}"))
+                    .dir(rune::Direction::Auto)
+                    .font(TOOL_TEXT)
+                    .color(if tool.status == ToolStatus::Error { p.danger } else { p.muted })
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            ),
+        ToolKind::Generic { name, title } => {
+            let label = if title.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}: {title}")
+            };
+            row()
+                .key(format!("tool-{idx}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(status_dot(dot_color, 5.0))
+                .child(
+                    text(label)
+                        .font(TOOL_TEXT)
+                        .color(if tool.status == ToolStatus::Error { p.danger } else { p.muted })
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+        }
+    }
+}
+
 fn status_dot(color: Color, size: f32) -> El {
     el().w(size).h(size).radius(size * 0.5).fill(color)
 }
@@ -590,7 +701,7 @@ fn status_badge(
     host: &dyn SubagentsHost,
     p: &Pal,
     entry: &Entry<'_>,
-    preview: Option<&StreamPreview<'_>>,
+    preview: Option<&StreamPreview>,
 ) -> (&'static str, Color) {
     let id = entry.info.id.as_str();
     if host.subagent_failed(id) {
@@ -601,6 +712,9 @@ fn status_badge(
     }
     if entry.running {
         if let Some(prev) = preview {
+            if prev.waiting_on.is_some() {
+                return ("Waiting", p.warning);
+            }
             if prev.tools.iter().any(|t| t.status == ToolStatus::Running) {
                 return ("Tool", p.info);
             }
@@ -646,71 +760,6 @@ fn format_elapsed(entry: &Entry<'_>, clock_ms: i64) -> Option<String> {
     }
 }
 
-fn extract_preview<'a>(transcript: &'a Transcript) -> StreamPreview<'a> {
-    let has_messages = !transcript.messages.is_empty();
-    let mut tools: Vec<ToolPreview> = Vec::new();
-    let mut reasoning: Option<(std::borrow::Cow<'_, str>, bool)> = None;
-    let mut reply_text: Option<std::borrow::Cow<'_, str>> = None;
-
-    // Walk backward from the latest assistant turn until the preceding user message.
-    for msg in transcript.messages.iter().rev() {
-        match msg {
-            Message::User { .. } => break,
-            Message::Assistant(a) => {
-                for part in a.parts.iter().rev() {
-                    match part {
-                        Part::Tool(tool) if tools.len() < MAX_RECENT_TOOLS => {
-                            tools.push(ToolPreview {
-                                name: tool.name.as_str().to_owned(),
-                                title: tool.title(),
-                                status: tool.status.clone(),
-                            });
-                        }
-                        Part::Reasoning { text, completed, .. } if reasoning.is_none() => {
-                            if !text.is_blank() {
-                                reasoning = Some((text.as_cow(), completed.get().is_none()));
-                            }
-                        }
-                        Part::Text { text } if reply_text.is_none() => {
-                            if !text.is_blank() {
-                                reply_text = Some(text.as_cow());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-        if reply_text.is_some() && reasoning.is_some() && tools.len() >= MAX_RECENT_TOOLS {
-            break;
-        }
-    }
-    tools.reverse();
-
-    let (reasoning_snippet, reasoning_active) = match reasoning {
-        Some((s, active)) => (Some(tail_lines(s.trim(), REASONING_TAIL_LINES, 220)), active),
-        None => (None, false),
-    };
-    let text_lines = if !tools.is_empty() && reasoning_snippet.is_some() {
-        4
-    } else if !tools.is_empty() || reasoning_snippet.is_some() {
-        6
-    } else {
-        TEXT_TAIL_LINES
-    };
-    let text_snippet = reply_text.map(|s| tail_lines(s.trim(), text_lines, 560));
-
-    StreamPreview {
-        tools,
-        reasoning: reasoning_snippet,
-        reasoning_active,
-        text: text_snippet,
-        has_messages,
-        _marker: std::marker::PhantomData,
-    }
-}
-
 /// Compact footer action inside the composer activity popover to open the Subagent Monitor window.
 pub(crate) fn popover_footer<H: SubagentsHost + 'static>(host: &H, p: &Pal) -> Option<El> {
     if !host.can_open_subagent_monitor() {
@@ -746,28 +795,4 @@ pub(crate) fn popover_footer<H: SubagentsHost + 'static>(host: &H, p: &Pal) -> O
             .child(session_view::popover::divider(p, "monitor-rule"))
             .child(el().w_full().padding(crate::PANEL_PAD).child(btn)),
     )
-}
-
-/// Extracts the last `max_lines` non-empty lines (capped at `max_chars`) so streaming tokens
-/// remain visible at the tail of each card.
-fn tail_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
-    let mut kept: Vec<&str> = Vec::with_capacity(max_lines);
-    for line in s.lines().rev() {
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() && kept.is_empty() {
-            continue;
-        }
-        kept.push(trimmed);
-        if kept.len() >= max_lines {
-            break;
-        }
-    }
-    kept.reverse();
-    let joined = kept.join("\n");
-    if joined.chars().count() <= max_chars {
-        return joined;
-    }
-    let skip = joined.chars().count().saturating_sub(max_chars);
-    let byte_start = joined.char_indices().nth(skip).map_or(0, |(i, _)| i);
-    format!("\u{2026}{}", joined[byte_start..].trim_start())
 }

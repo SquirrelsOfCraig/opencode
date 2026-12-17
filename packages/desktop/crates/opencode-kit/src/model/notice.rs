@@ -138,6 +138,59 @@ fn script_notice_body(bg: Option<&super::BackgroundResult>, raw_text: Option<&st
     cap_job_body(raw)
 }
 
+/// Hard ceiling on single-line incoming `agent-message` preview characters kept in `NoticeKind::Text`.
+const MAX_AGENT_MESSAGE_CHARS: usize = 180;
+
+fn agent_message_notice(m: &Value, description: Option<&str>) -> NoticeKind {
+    let from = m["metadata"]["fromTitle"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| m["metadata"]["fromSessionID"].as_str().map(str::trim).filter(|v| !v.is_empty()));
+    let heading = description
+        .map(str::to_owned)
+        .or_else(|| from.map(|f| format!("Message from {f}")))
+        .unwrap_or_else(|| "Message from agent".to_owned());
+    let body = m["text"]
+        .as_str()
+        .map(|raw| {
+            raw.strip_prefix("[Message from agent ")
+                .and_then(|rest| rest.split_once('\n').map(|(_, b)| b))
+                .unwrap_or(raw)
+        })
+        .map(collapse_single_line)
+        .filter(|b| !b.is_empty());
+    let text = match body {
+        Some(b) => format!("{heading}: {b}"),
+        None => heading,
+    };
+    NoticeKind::Text(text)
+}
+
+fn collapse_single_line(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            if chars + 1 >= MAX_AGENT_MESSAGE_CHARS {
+                out.push('\u{2026}');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars >= MAX_AGENT_MESSAGE_CHARS {
+                out.push('\u{2026}');
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+    }
+    out
+}
+
 /// How a background shell or subagent ended (`metadata.state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -240,6 +293,9 @@ fn kind(ty: &str, m: &Value) -> Option<NoticeKind> {
             }
             let bg = m["text"].as_str().and_then(super::parse_background_result);
             let source = m["metadata"]["source"].as_str();
+            if source == Some("agent-message") {
+                return Some(agent_message_notice(m, description));
+            }
             let is_subagent = source == Some("subagent")
                 || (source.is_none() && matches!(&bg, Some(b) if b.kind == super::BackgroundResultKind::Subagent));
             let is_shell = source == Some("shell")
