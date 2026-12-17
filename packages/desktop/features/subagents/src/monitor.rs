@@ -33,10 +33,10 @@ const TOOL_TEXT: TextStyle = session_view::style::TOOL_CODE.lh(16.0);
 /// Which subagents are shown in the monitor grid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MonitorFilter {
-    /// Only currently running subagents (or subagents with a running descendant).
+    /// Only currently running subagents (or subagents with a running descendant / active flight).
+    #[default]
     Active,
     /// Running subagents pinned first, followed by recently completed subagents.
-    #[default]
     All,
 }
 
@@ -83,6 +83,10 @@ fn is_running(host: &dyn SubagentsHost, id: &str) -> bool {
     host.running_sessions().contains(id) || crate::subtree_running(host, id)
 }
 
+fn held_for_flight(host: &dyn SubagentsHost, id: &str) -> bool {
+    host.monitor_state().is_some_and(|m| m.overlay.involves(id))
+}
+
 pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFilter) -> Vec<Entry<'a>> {
     let all = host.monitor_sessions();
     let mut entries: Vec<Entry<'a>> = all
@@ -90,7 +94,8 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
         .filter(|s| s.parent.is_some() && s.archived().is_none())
         .filter_map(|info| {
             let running = is_running(host, &info.id);
-            if filter == MonitorFilter::Active && !running {
+            let held = held_for_flight(host, &info.id);
+            if filter == MonitorFilter::Active && !running && !held {
                 return None;
             }
             let started = host.run_started(&info.id, None);
@@ -103,13 +108,14 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
         })
         .collect();
 
-    // Include the primary main (root) chat: any root that is running or owns a running subagent,
-    // or else the single most recently active root session.
+    // Include the primary main (root) chat: any root that is running, owns a running subagent,
+    // or is part of an in-flight message animation, or else the single most recently active root.
     let mut added_main = false;
     for info in all.iter().filter(|s| s.parent.is_none() && s.archived().is_none()) {
         let self_running = host.running_sessions().contains(info.id.as_str());
         let subtree_active = crate::subtree_running(host, &info.id);
-        if self_running || subtree_active {
+        let held = held_for_flight(host, &info.id);
+        if self_running || subtree_active || held {
             let started = host.run_started(&info.id, None);
             let sort_ms = started.max(info.updated).max(info.created);
             entries.push(Entry { info, is_main: true, running: self_running, started, sort_ms });
@@ -142,7 +148,7 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
 
 /// Renders the full Subagent Monitor surface (header bar + responsive scrollable card grid).
 pub fn view<H: SubagentsHost + 'static>(host: &H, p: &Pal, width: f32) -> El {
-    let filter = host.monitor_state().map_or(MonitorFilter::All, |m| m.filter);
+    let filter = host.monitor_state().map_or(MonitorFilter::Active, |m| m.filter);
     let all_entries = collect_entries(host, MonitorFilter::All);
     let total_count = all_entries.len();
     let running_count = all_entries.iter().filter(|e| e.running).count();
@@ -150,7 +156,11 @@ pub fn view<H: SubagentsHost + 'static>(host: &H, p: &Pal, width: f32) -> El {
         MonitorFilter::All => all_entries,
         MonitorFilter::Active => all_entries
             .into_iter()
-            .filter(|e| e.running || (e.is_main && crate::subtree_running(host, &e.info.id)))
+            .filter(|e| {
+                e.running
+                    || held_for_flight(host, &e.info.id)
+                    || (e.is_main && crate::subtree_running(host, &e.info.id))
+            })
             .collect(),
     };
 

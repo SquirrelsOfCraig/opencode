@@ -90,6 +90,13 @@ pub struct OverlayState {
     scanned_sessions: FxHashSet<String>,
 }
 
+impl OverlayState {
+    /// True while `id` is the sender or recipient of an in-flight message animation.
+    pub fn involves(&self, id: &str) -> bool {
+        self.flights.iter().any(|f| f.from_id == id || f.to_id == id)
+    }
+}
+
 /// Side effects returned by [`step`] for the host poll loop to execute.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OverlayEffects {
@@ -131,12 +138,33 @@ pub fn scan(
     reduced_motion: bool,
 ) -> OverlaySnapshot {
     let entries = collect_entries(host, filter);
-    let visible_ids: FxHashSet<String> = entries.iter().map(|e| e.info.id.to_string()).collect();
+    let mut visible_ids: FxHashSet<String> = entries.iter().map(|e| e.info.id.to_string()).collect();
+    // In Active mode, also include sessions that just went idle within RECENT_SEND_WINDOW_MS so a
+    // final `send_message` right before stopping still triggers a flight and holds the card visible.
+    let scan_entries = if filter == MonitorFilter::Active {
+        let all = collect_entries(host, MonitorFilter::All);
+        let mut extra = Vec::new();
+        for e in all {
+            let id = e.info.id.as_str();
+            if visible_ids.contains(id) {
+                extra.push(e);
+                continue;
+            }
+            let ended_at = e.info.idle.get().unwrap_or(e.info.updated);
+            if ended_at > 0 && now_ms.saturating_sub(ended_at) <= RECENT_SEND_WINDOW_MS {
+                visible_ids.insert(id.to_owned());
+                extra.push(e);
+            }
+        }
+        extra
+    } else {
+        entries
+    };
     let mut wait_links: Vec<WaitLink> = Vec::new();
     let mut sends: Vec<ObservedSend> = Vec::new();
     let mut scanned_now: Vec<String> = Vec::new();
 
-    for entry in &entries {
+    for entry in &scan_entries {
         let from_id = entry.info.id.as_str();
         let Some(transcript) = host.monitor_transcript(from_id) else {
             continue;
