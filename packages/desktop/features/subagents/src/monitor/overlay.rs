@@ -2,10 +2,14 @@
 //!
 //! 1. **Traveling message packets (`send_message`):** when a visible subagent sends a message to
 //!    another visible subagent, pulses the sender card (`from_rect`) with a glowing border and
-//!    launch ring, glides a multi-layered glowing orb with a 14-segment comet trail along a curved
-//!    quadratic Bézier arc (~1,450 ms, quadratic ease-out), and lingers (~950 ms) while pulsing
-//!    the recipient card (`to_rect`) with double concentric ripple rings and fading the arc.
-//! 2. **Active wait links (`wait_agent`):** when a visible subagent has a `Pending` or `Running`
+//!    launch ring, glides a multi-layered glowing orb (`info` -> `accent`) with a 14-segment comet
+//!    trail along a curved quadratic Bézier arc (~1,450 ms, quadratic ease-out), and lingers
+//!    (~1,550 ms, gentle ease-out fade) while pulsing the recipient card (`to_rect`) with double
+//!    concentric ripple rings and fading the arc and lingering trail.
+//! 2. **Subagent spawn flights (`FlightKind::Spawn`):** when a visible parent spawns a new
+//!    subagent, fires the same flight animation in green (`Pal::success` with `Pal::on_fill` hot
+//!    center) from parent card to child card.
+//! 3. **Active wait links (`wait_agent`):** when a visible subagent has a `Pending` or `Running`
 //!    `wait_agent` call targeting another visible subagent, draws a subtle curved connector with
 //!    an arrowhead and a slow-moving pulsing dot traveling along the curve (30 fps ambient cap).
 //!
@@ -26,7 +30,7 @@ use crate::SubagentsHost;
 /// Duration of the message packet flight from sender card to recipient card (ms).
 const FLIGHT_DURATION_MS: i64 = 1_450;
 /// Duration of the arrival/linger phase after the packet reaches the target card (ms).
-const ARRIVAL_PULSE_MS: i64 = 950;
+const ARRIVAL_PULSE_MS: i64 = 1_550;
 /// Arrival pulse starts slightly before `t = 1.0` so the impact ripples bloom on contact.
 const ARRIVAL_LEAD_MS: i64 = 120;
 /// Fraction of the flight during which the sender launch highlight and ring are visible.
@@ -43,6 +47,8 @@ const WAIT_FRAME_MS: u64 = 33;
 const MAX_SCAN_MESSAGES: usize = 24;
 /// Maximum seen `send_message` call IDs retained (FIFO eviction with `shrink_to` hysteresis).
 const MAX_SEEN_SENDS: usize = 256;
+/// Maximum seen spawned subagent IDs retained (FIFO eviction with `shrink_to` hysteresis).
+const MAX_SEEN_SPAWNS: usize = 256;
 /// Maximum concurrent in-flight message animations.
 const MAX_ACTIVE_FLIGHTS: usize = 32;
 /// Maximum baseline-scanned session IDs retained.
@@ -60,9 +66,19 @@ pub enum OverlayPhase {
     Animating { frame_ms: i64 },
 }
 
-/// One active `send_message` packet traveling between two visible monitor cards.
+/// Visual variant of an animated flight between two visible monitor cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlightKind {
+    /// Inter-agent `send_message` packet (`info` -> `accent`).
+    Message,
+    /// Newly spawned subagent flight from parent card to child card (`success`).
+    Spawn,
+}
+
+/// One active animated packet traveling between two visible monitor cards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageFlight {
+    pub kind: FlightKind,
     pub call_id: String,
     pub from_id: String,
     pub to_id: String,
@@ -86,6 +102,11 @@ pub struct OverlayState {
     /// Bounded set of observed `send_message` call IDs so each triggers at most one flight.
     seen_sends: FxHashSet<String>,
     seen_order: VecDeque<String>,
+    /// Bounded set of observed spawned subagent session IDs so each triggers at most one flight.
+    seen_spawns: FxHashSet<String>,
+    seen_spawn_order: VecDeque<String>,
+    /// Whether the initial monitor scan has seeded `seen_spawns` with pre-existing subagents.
+    spawn_baseline_done: bool,
     /// Bounded set of session IDs whose transcripts have already been baseline-scanned.
     scanned_sessions: FxHashSet<String>,
 }
@@ -114,6 +135,13 @@ struct ObservedSend {
     live_or_recent: bool,
 }
 
+/// A subagent session with a visible parent observed in the monitor grid.
+struct ObservedSpawn {
+    child_id: String,
+    parent_id: String,
+    recent: bool,
+}
+
 /// Snapshot of visible cards and inter-agent edges extracted from the host on a poll tick.
 pub struct OverlaySnapshot {
     now_ms: i64,
@@ -121,6 +149,8 @@ pub struct OverlaySnapshot {
     visible_ids: FxHashSet<String>,
     wait_links: Vec<WaitLink>,
     sends: Vec<ObservedSend>,
+    spawns: Vec<ObservedSpawn>,
+    baseline_seed_spawns: Vec<String>,
     scanned_now: Vec<String>,
 }
 
@@ -160,12 +190,46 @@ pub fn scan(
     } else {
         entries
     };
+    let baseline_seed_spawns = if host
+        .monitor_state()
+        .is_none_or(|m| !m.overlay.spawn_baseline_done)
+    {
+        let mut seeds: Vec<(i64, String)> = host
+            .monitor_sessions()
+            .iter()
+            .filter(|s| s.parent.is_some() && s.archived().is_none())
+            .filter(|s| s.created <= 0 || now_ms.saturating_sub(s.created) > RECENT_SEND_WINDOW_MS)
+            .map(|s| (s.updated.max(s.created), s.id.to_string()))
+            .collect();
+        if seeds.len() > MAX_SEEN_SPAWNS {
+            seeds.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            seeds.drain(..seeds.len() - MAX_SEEN_SPAWNS);
+        }
+        seeds.into_iter().map(|(_, id)| id).collect()
+    } else {
+        Vec::new()
+    };
+
     let mut wait_links: Vec<WaitLink> = Vec::new();
     let mut sends: Vec<ObservedSend> = Vec::new();
+    let mut spawns: Vec<ObservedSpawn> = Vec::new();
     let mut scanned_now: Vec<String> = Vec::new();
 
     for entry in &scan_entries {
         let from_id = entry.info.id.as_str();
+        if let Some(parent_id) = entry.info.parent.as_deref()
+            && parent_id != from_id
+            && visible_ids.contains(parent_id)
+            && visible_ids.contains(from_id)
+        {
+            let recent = entry.info.created > 0
+                && now_ms.saturating_sub(entry.info.created) <= RECENT_SEND_WINDOW_MS;
+            spawns.push(ObservedSpawn {
+                child_id: from_id.to_owned(),
+                parent_id: parent_id.to_owned(),
+                recent,
+            });
+        }
         let Some(transcript) = host.monitor_transcript(from_id) else {
             continue;
         };
@@ -238,6 +302,8 @@ pub fn scan(
         visible_ids,
         wait_links,
         sends,
+        spawns,
+        baseline_seed_spawns,
         scanned_now,
     }
 }
@@ -247,8 +313,10 @@ pub fn scan(
 /// until the next 30 fps ambient frame), or `None` when [`step`] must run.
 pub fn skip_step(state: &OverlayState, snap: &OverlaySnapshot) -> Option<OverlayEffects> {
     let has_new_send = snap.sends.iter().any(|s| !state.seen_sends.contains(&s.call_id));
+    let has_new_spawn = !state.spawn_baseline_done
+        || snap.spawns.iter().any(|s| !state.seen_spawns.contains(&s.child_id));
     let has_new_scan = snap.scanned_now.iter().any(|id| !state.scanned_sessions.contains(id));
-    if has_new_send || has_new_scan || state.wait_links != snap.wait_links {
+    if has_new_send || has_new_spawn || has_new_scan || state.wait_links != snap.wait_links {
         return None;
     }
     match state.phase {
@@ -302,13 +370,60 @@ pub fn step(state: &mut OverlayState, event: OverlayEvent) -> OverlayEffects {
         if state.seen_sends.contains(&send.call_id) {
             continue;
         }
-        record_seen_send(state, send.call_id.clone());
+        record_seen(
+            &mut state.seen_sends,
+            &mut state.seen_order,
+            MAX_SEEN_SENDS,
+            send.call_id.clone(),
+        );
         let already_scanned = state.scanned_sessions.contains(&send.from_id);
         if (send.live_or_recent || already_scanned) && state.flights.len() < MAX_ACTIVE_FLIGHTS {
             state.flights.push(MessageFlight {
+                kind: FlightKind::Message,
                 call_id: send.call_id,
                 from_id: send.from_id,
                 to_id: send.to_id,
+                started_ms: now_ms,
+                duration_ms: FLIGHT_DURATION_MS,
+            });
+            launched = true;
+        }
+    }
+
+    // 2b. Seed baseline existing subagents (excluding brand-new `<2.5s` spawns) on first scan,
+    //     and launch green spawn flights for newly spawned subagents with visible parents.
+    if !state.spawn_baseline_done {
+        for id in snap.baseline_seed_spawns {
+            record_seen(&mut state.seen_spawns, &mut state.seen_spawn_order, MAX_SEEN_SPAWNS, id);
+        }
+        for spawn in &snap.spawns {
+            if !spawn.recent {
+                record_seen(
+                    &mut state.seen_spawns,
+                    &mut state.seen_spawn_order,
+                    MAX_SEEN_SPAWNS,
+                    spawn.child_id.clone(),
+                );
+            }
+        }
+        state.spawn_baseline_done = true;
+    }
+    for spawn in snap.spawns {
+        if state.seen_spawns.contains(&spawn.child_id) {
+            continue;
+        }
+        record_seen(
+            &mut state.seen_spawns,
+            &mut state.seen_spawn_order,
+            MAX_SEEN_SPAWNS,
+            spawn.child_id.clone(),
+        );
+        if state.flights.len() < MAX_ACTIVE_FLIGHTS {
+            state.flights.push(MessageFlight {
+                kind: FlightKind::Spawn,
+                call_id: format!("spawn:{}", spawn.child_id),
+                from_id: spawn.parent_id,
+                to_id: spawn.child_id,
                 started_ms: now_ms,
                 duration_ms: FLIGHT_DURATION_MS,
             });
@@ -355,18 +470,26 @@ pub fn step(state: &mut OverlayState, event: OverlayEvent) -> OverlayEffects {
     OverlayEffects { changed, wake_after_ms }
 }
 
-fn record_seen_send(state: &mut OverlayState, call_id: String) {
-    if !state.seen_sends.insert(call_id.clone()) {
+fn record_seen(
+    set: &mut FxHashSet<String>,
+    order: &mut VecDeque<String>,
+    limit: usize,
+    id: String,
+) {
+    if !set.insert(id.clone()) {
         return;
     }
-    state.seen_order.push_back(call_id);
-    while state.seen_order.len() > MAX_SEEN_SENDS {
-        if let Some(evicted) = state.seen_order.pop_front() {
-            state.seen_sends.remove(&evicted);
+    order.push_back(id);
+    while order.len() > limit {
+        if let Some(evicted) = order.pop_front() {
+            set.remove(&evicted);
         }
     }
-    if state.seen_sends.capacity() > MAX_SEEN_SENDS * 2 {
-        state.seen_sends.shrink_to(MAX_SEEN_SENDS);
+    if set.capacity() > limit * 2 {
+        set.shrink_to(limit);
+    }
+    if order.capacity() > limit * 2 {
+        order.shrink_to(limit);
     }
 }
 
@@ -523,6 +646,34 @@ fn paint_wait_link(
     *shape = s;
 }
 
+#[derive(Clone, Copy)]
+struct FlightPalette {
+    start: Color,
+    end: Color,
+    on_fill: Color,
+}
+
+impl FlightPalette {
+    fn for_kind(p: &Pal, kind: FlightKind) -> Self {
+        match kind {
+            FlightKind::Message => Self {
+                start: p.info,
+                end: p.accent,
+                on_fill: p.on_fill,
+            },
+            FlightKind::Spawn => Self {
+                start: p.success,
+                end: p.success,
+                on_fill: p.on_fill,
+            },
+        }
+    }
+}
+
+fn arrival_linger_fade(arrival_t: f32) -> f32 {
+    (1.0 - arrival_t.clamp(0.0, 1.0)).powf(1.35)
+}
+
 fn paint_message_flight(
     shape: &mut Shape,
     p: &Pal,
@@ -531,9 +682,10 @@ fn paint_message_flight(
     flight: &MessageFlight,
     frame_ms: i64,
 ) {
-    let Some((p0, ctrl, p2)) = arc_between(a, b) else {
+    let Some(arc @ (p0, _, p2)) = arc_between(a, b) else {
         return;
     };
+    let colors = FlightPalette::for_kind(p, flight.kind);
     let elapsed = (frame_ms - flight.started_ms).max(0) as f32;
     let duration = (flight.duration_ms.max(1)) as f32;
     let raw_t = (elapsed / duration).clamp(0.0, 1.0);
@@ -549,7 +701,8 @@ fn paint_message_flight(
     } else {
         0.0
     };
-    let arc_fade = if in_arrival { 1.0 - arrival_t * arrival_t } else { 1.0 };
+    let final_fade = if in_arrival { arrival_linger_fade(arrival_t) } else { 1.0 };
+    let orb_fade = if in_arrival { (1.0 - arrival_t / 0.22).clamp(0.0, 1.0) } else { 1.0 };
 
     let mut s = std::mem::take(shape);
 
@@ -558,35 +711,35 @@ fn paint_message_flight(
     if raw_t < LAUNCH_WINDOW {
         let launch_fade = smoothstep_falloff(launch_t);
         s = paint_card_glow(
-            s, a, blend_color(p.info, p.accent, 0.55), p.info,
+            s, a, blend_color(colors.start, colors.end, 0.55), colors.start,
             launch_fade, 0.05 * launch_fade * launch_fade,
         );
     }
     if in_arrival {
         let inv_a = 1.0 - arrival_t;
-        let glow = smoothstep_falloff(arrival_t) * (arrival_t / 0.12).clamp(0.0, 1.0);
+        let glow = final_fade * (arrival_t / 0.12).clamp(0.0, 1.0);
         s = paint_card_glow(
-            s, b, blend_color(p.accent, p.on_fill, 0.25 * inv_a), p.accent,
+            s, b, blend_color(colors.end, colors.on_fill, 0.25 * inv_a), colors.end,
             glow, 0.08 * glow * glow,
         );
     }
 
     // 2. Glowing quadratic Bézier arc + directional arrowhead at the destination.
-    s = paint_flight_arc(s, p, p0, ctrl, p2, arc_fade);
+    s = paint_flight_arc(s, colors, arc, final_fade);
 
     // 3. Expanding launch ring & beacon at origin while launching.
     if raw_t < LAUNCH_WINDOW {
-        s = paint_launch_ring(s, p, p0, launch_t);
+        s = paint_launch_ring(s, colors, p0, launch_t);
     }
 
-    // 4. 14-segment tapered comet trail + multi-layered glowing orb head while in flight.
-    if raw_t < 1.0 {
-        s = paint_comet_and_orb(s, p, p0, ctrl, p2, t);
+    // 4. 14-segment tapered comet trail + multi-layered glowing orb head (lingering smoothly on arrival).
+    if raw_t < 1.0 || final_fade > 0.005 {
+        s = paint_comet_and_orb(s, colors, arc, t, final_fade, orb_fade);
     }
 
     // 5. Double concentric expanding ripple rings + landing beacon on Card B.
     if in_arrival {
-        s = paint_arrival_ripples(s, p, p2, arrival_t);
+        s = paint_arrival_ripples(s, colors, p2, arrival_t);
     }
 
     *shape = s;
@@ -606,7 +759,7 @@ fn paint_card_glow(
     intensity: f32,
     flash_alpha: f32,
 ) -> Shape {
-    if intensity <= 0.01 {
+    if intensity <= 0.005 {
         return shape;
     }
     let radius = super::CARD_RADIUS;
@@ -621,15 +774,21 @@ fn paint_card_glow(
         .stroke_with(rounded_rect_points(rect, radius), true, 1.8, LineCap::Round, core.alpha(0.92 * intensity))
 }
 
-fn paint_flight_arc(shape: Shape, p: &Pal, p0: [f32; 2], ctrl: [f32; 2], p2: [f32; 2], arc_fade: f32) -> Shape {
-    if arc_fade <= 0.01 {
+fn paint_flight_arc(
+    shape: Shape,
+    colors: FlightPalette,
+    arc: ([f32; 2], [f32; 2], [f32; 2]),
+    arc_fade: f32,
+) -> Shape {
+    if arc_fade <= 0.005 {
         return shape;
     }
+    let (p0, ctrl, p2) = arc;
     let guide = sample_quad(p0, ctrl, p2, 0.0, 1.0, 32);
-    let beam = blend_color(p.info, p.accent, 0.55);
-    let filament = blend_color(p.accent, p.on_fill, 0.45);
+    let beam = blend_color(colors.start, colors.end, 0.55);
+    let filament = blend_color(colors.end, colors.on_fill, 0.45);
     let mut s = shape
-        .stroke_with(guide.clone(), false, 8.0, LineCap::Round, p.info.alpha(0.24 * arc_fade))
+        .stroke_with(guide.clone(), false, 8.0, LineCap::Round, colors.start.alpha(0.24 * arc_fade))
         .stroke_with(guide.clone(), false, 2.8, LineCap::Round, beam.alpha(0.84 * arc_fade))
         .stroke_with(guide, false, 1.2, LineCap::Round, filament.alpha(0.50 * arc_fade));
 
@@ -647,84 +806,97 @@ fn paint_flight_arc(shape: Shape, p: &Pal, p0: [f32; 2], ctrl: [f32; 2], p2: [f3
             vec![tip, [base[0] + px * half_w, base[1] + py * half_w], notch, [base[0] - px * half_w, base[1] - py * half_w]]
         };
         s = s
-            .fill(dart(5.5, 16.0, 11.0, 8.2), p.accent.alpha(0.28 * arc_fade))
-            .fill(dart(3.5, 12.0, 8.5, 6.0), blend_color(p.accent, p.on_fill, 0.25).alpha(0.94 * arc_fade));
+            .fill(dart(5.5, 16.0, 11.0, 8.2), colors.end.alpha(0.28 * arc_fade))
+            .fill(dart(3.5, 12.0, 8.5, 6.0), blend_color(colors.end, colors.on_fill, 0.25).alpha(0.94 * arc_fade));
     }
     s
 }
 
-fn paint_launch_ring(mut shape: Shape, p: &Pal, p0: [f32; 2], launch_t: f32) -> Shape {
+fn paint_launch_ring(mut shape: Shape, colors: FlightPalette, p0: [f32; 2], launch_t: f32) -> Shape {
     let inv_l = 1.0 - launch_t;
     let fade = smoothstep_falloff(launch_t);
     let expand = 1.0 - inv_l * inv_l;
-    let core = blend_color(p.info, p.accent, 0.55);
-    shape = paint_ring(shape, p0, 6.0 + 24.0 * expand, 2.6 - 1.2 * launch_t, core, p.info, 0.88 * fade);
+    let core = blend_color(colors.start, colors.end, 0.55);
+    shape = paint_ring(shape, p0, 6.0 + 24.0 * expand, 2.6 - 1.2 * launch_t, core, colors.start, 0.88 * fade);
     if fade > 0.04 {
-        shape = shape.fill(circle_points(p0, 2.5 + 6.5 * inv_l, 14), p.info.alpha(0.55 * fade));
+        shape = shape.fill(circle_points(p0, 2.5 + 6.5 * inv_l, 14), colors.start.alpha(0.55 * fade));
     }
     shape
 }
 
-fn paint_comet_and_orb(mut shape: Shape, p: &Pal, p0: [f32; 2], ctrl: [f32; 2], p2: [f32; 2], t: f32) -> Shape {
-    let trail_len = 0.42;
-    let t_start = (t - trail_len).max(0.0);
-    let segs = 14usize;
-    let hot_accent = blend_color(p.accent, p.on_fill, 0.35);
-    for i in 0..segs {
-        let f0 = i as f32 / segs as f32;
-        let f1 = (i + 1) as f32 / segs as f32;
-        let u0 = t_start + (t - t_start) * f0;
-        let u1 = t_start + (t - t_start) * f1;
-        if u1 - u0 < 1e-4 {
-            continue;
+fn paint_comet_and_orb(
+    mut shape: Shape,
+    colors: FlightPalette,
+    arc: ([f32; 2], [f32; 2], [f32; 2]),
+    t: f32,
+    trail_fade: f32,
+    orb_fade: f32,
+) -> Shape {
+    let (p0, ctrl, p2) = arc;
+    if trail_fade > 0.005 {
+        let trail_len = 0.42;
+        let t_start = (t - trail_len).max(0.0);
+        let segs = 14usize;
+        let hot_end = blend_color(colors.end, colors.on_fill, 0.35);
+        for i in 0..segs {
+            let f0 = i as f32 / segs as f32;
+            let f1 = (i + 1) as f32 / segs as f32;
+            let u0 = t_start + (t - t_start) * f0;
+            let u1 = t_start + (t - t_start) * f1;
+            if u1 - u0 < 1e-4 {
+                continue;
+            }
+            let mid_f = (f0 + f1) * 0.5;
+            let seg_pts = sample_quad(p0, ctrl, p2, u0, u1, 4);
+            let halo_w = 2.0 + 7.5 * mid_f;
+            let halo_a = (0.04 + 0.28 * mid_f * mid_f) * trail_fade;
+            let core_w = 1.0 + 4.4 * mid_f;
+            let core_a = (0.12 + 0.84 * mid_f * mid_f) * trail_fade;
+            shape = shape
+                .stroke_with(seg_pts.clone(), false, halo_w, LineCap::Round, blend_color(colors.start, colors.end, mid_f).alpha(halo_a))
+                .stroke_with(seg_pts, false, core_w, LineCap::Round, blend_color(colors.start, hot_end, mid_f).alpha(core_a));
         }
-        let mid_f = (f0 + f1) * 0.5;
-        let seg_pts = sample_quad(p0, ctrl, p2, u0, u1, 4);
-        let halo_w = 2.0 + 7.5 * mid_f;
-        let halo_a = 0.04 + 0.28 * mid_f * mid_f;
-        let core_w = 1.0 + 4.4 * mid_f;
-        let core_a = 0.12 + 0.84 * mid_f * mid_f;
-        shape = shape
-            .stroke_with(seg_pts.clone(), false, halo_w, LineCap::Round, blend_color(p.info, p.accent, mid_f).alpha(halo_a))
-            .stroke_with(seg_pts, false, core_w, LineCap::Round, blend_color(p.info, hot_accent, mid_f).alpha(core_a));
     }
 
-    let head = quad_pt(p0, ctrl, p2, t);
+    if orb_fade > 0.005 {
+        let head = quad_pt(p0, ctrl, p2, t);
+        shape = shape
+            .fill(circle_points(head, 19.0, 22), colors.end.alpha(0.18 * orb_fade))
+            .fill(circle_points(head, 10.0, 18), colors.start.alpha(0.45 * orb_fade))
+            .fill(circle_points(head, 5.5, 16), colors.end.alpha(orb_fade))
+            .fill(circle_points(head, 2.5, 12), blend_color(colors.end, colors.on_fill, 0.78).alpha(orb_fade));
+    }
     shape
-        .fill(circle_points(head, 19.0, 22), p.accent.alpha(0.18))
-        .fill(circle_points(head, 10.0, 18), p.info.alpha(0.45))
-        .fill(circle_points(head, 5.5, 16), p.accent)
-        .fill(circle_points(head, 2.5, 12), blend_color(p.accent, p.on_fill, 0.78))
 }
 
-fn paint_arrival_ripples(mut shape: Shape, p: &Pal, p2: [f32; 2], arrival_t: f32) -> Shape {
+fn paint_arrival_ripples(mut shape: Shape, colors: FlightPalette, p2: [f32; 2], arrival_t: f32) -> Shape {
     let inv_a = 1.0 - arrival_t;
     let ease_a = 1.0 - inv_a * inv_a * inv_a;
-    let fade_a = smoothstep_falloff(arrival_t);
+    let fade_a = arrival_linger_fade(arrival_t);
     shape = paint_ring(
         shape, p2, 6.0 + 34.0 * ease_a, 2.8 - 1.1 * arrival_t,
-        blend_color(p.accent, p.on_fill, 0.30 * inv_a), p.accent, 0.92 * fade_a,
+        blend_color(colors.end, colors.on_fill, 0.30 * inv_a), colors.end, 0.92 * fade_a,
     );
 
     if arrival_t > 0.14 {
         let sub_t = ((arrival_t - 0.14) / 0.86).clamp(0.0, 1.0);
         let inv_b = 1.0 - sub_t;
         let ease_b = 1.0 - inv_b * inv_b;
-        let fade_b = smoothstep_falloff(sub_t);
-        shape = paint_ring(shape, p2, 5.0 + 23.0 * ease_b, 2.2 - 0.9 * sub_t, p.info, p.info, 0.84 * fade_b);
+        let fade_b = arrival_linger_fade(sub_t);
+        shape = paint_ring(shape, p2, 5.0 + 23.0 * ease_b, 2.2 - 0.9 * sub_t, colors.start, colors.start, 0.84 * fade_b);
     }
 
     let beacon_fade = fade_a * (arrival_t / 0.12).clamp(0.0, 1.0);
-    if beacon_fade > 0.02 {
+    if beacon_fade > 0.005 {
         shape = shape
-            .fill(circle_points(p2, 4.5 + 11.5 * inv_a, 16), p.accent.alpha(0.32 * beacon_fade))
-            .fill(circle_points(p2, 2.0 + 4.5 * inv_a, 14), blend_color(p.accent, p.on_fill, 0.65).alpha(0.88 * beacon_fade));
+            .fill(circle_points(p2, 4.5 + 11.5 * inv_a, 16), colors.end.alpha(0.32 * beacon_fade))
+            .fill(circle_points(p2, 2.0 + 4.5 * inv_a, 14), blend_color(colors.end, colors.on_fill, 0.65).alpha(0.88 * beacon_fade));
     }
     shape
 }
 
 fn paint_ring(shape: Shape, center: [f32; 2], radius: f32, width: f32, core: Color, halo: Color, alpha: f32) -> Shape {
-    if alpha <= 0.01 {
+    if alpha <= 0.005 {
         return shape;
     }
     let pts = circle_points(center, radius, 28);

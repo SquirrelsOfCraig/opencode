@@ -76,11 +76,41 @@ pub fn select_hydration_targets(host: &dyn SubagentsHost, filter: MonitorFilter)
 pub fn any_running(host: &dyn SubagentsHost) -> bool {
     host.sessions()
         .iter()
-        .any(|s| s.archived().is_none() && (host.running_sessions().contains(s.id.as_str()) || (s.parent.is_some() && is_running(host, &s.id))))
+        .any(|s| s.archived().is_none() && (is_active(host, &s.id) || (s.parent.is_some() && is_running(host, &s.id))))
 }
 
 fn is_running(host: &dyn SubagentsHost, id: &str) -> bool {
     host.running_sessions().contains(id) || crate::subtree_running(host, id)
+}
+
+/// True when `id` has running background work (scripts, shells, media) or is paused waiting on a
+/// permission, question, retry, or `wait_agent` call even while its own LLM turn is idle.
+fn is_waiting(host: &dyn SubagentsHost, id: &str) -> bool {
+    if host.subagent_waiting(id)
+        || host.subagent_failed(id)
+        || !crate::jobs::scripts(host, id).is_empty()
+        || !crate::jobs::media(host, id).is_empty()
+        || !crate::shells::running_for(host, id).is_empty()
+    {
+        return true;
+    }
+    host.monitor_transcript(id).is_some_and(|t| {
+        t.messages.iter().rev().take(4).any(|m| {
+            let opencode_kit::model::Message::Assistant(a) = m else { return false };
+            a.parts.iter().any(|p| {
+                matches!(
+                    p,
+                    opencode_kit::model::Part::Tool(tool)
+                        if tool.name.as_str() == "wait_agent"
+                            && matches!(tool.status, ToolStatus::Pending | ToolStatus::Running)
+                )
+            })
+        })
+    })
+}
+
+fn is_active(host: &dyn SubagentsHost, id: &str) -> bool {
+    host.running_sessions().contains(id) || is_waiting(host, id)
 }
 
 fn held_for_flight(host: &dyn SubagentsHost, id: &str) -> bool {
@@ -93,7 +123,7 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
         .iter()
         .filter(|s| s.parent.is_some() && s.archived().is_none())
         .filter_map(|info| {
-            let running = is_running(host, &info.id);
+            let running = is_running(host, &info.id) || is_waiting(host, &info.id);
             let held = held_for_flight(host, &info.id);
             if filter == MonitorFilter::Active && !running && !held {
                 return None;
@@ -112,7 +142,7 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
     // or is part of an in-flight message animation, or else the single most recently active root.
     let mut added_main = false;
     for info in all.iter().filter(|s| s.parent.is_none() && s.archived().is_none()) {
-        let self_running = host.running_sessions().contains(info.id.as_str());
+        let self_running = is_active(host, &info.id);
         let subtree_active = crate::subtree_running(host, &info.id);
         let held = held_for_flight(host, &info.id);
         if self_running || subtree_active || held {
@@ -422,11 +452,13 @@ fn build_card<H: SubagentsHost + 'static>(
     };
 
     let sw_quiet = host.software_decorative_reduced();
-    let waiting_on_agent = entry.running && preview.as_ref().is_some_and(|pr| pr.waiting_on.is_some());
+    let waiting_on_agent = preview.as_ref().is_some_and(|pr| pr.waiting_on.is_some());
+    let waiting_bg = !host.running_sessions().contains(id) && is_waiting(host, id);
     let status_indicator = if entry.running
         && !host.subagent_failed(id)
         && !host.subagent_waiting(id)
         && !waiting_on_agent
+        && !waiting_bg
     {
         if sw_quiet {
             activity_ring_static(p, 12.0)
@@ -773,6 +805,9 @@ fn status_badge(
             if prev.reasoning_active {
                 return ("Thinking", p.accent);
             }
+        }
+        if !host.running_sessions().contains(id) && is_waiting(host, id) {
+            return ("Waiting", p.warning);
         }
         if let Some(state) = host.subagent_state(id) {
             return (state, p.accent);
