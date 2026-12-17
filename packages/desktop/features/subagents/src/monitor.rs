@@ -20,6 +20,8 @@ pub const MAX_HYDRATED: usize = 16;
 
 /// Maximum number of cards rendered in the monitor grid.
 const MAX_CARDS: usize = 36;
+/// Corner radius shared between monitor cards and overlay card-highlight glows.
+pub(super) const CARD_RADIUS: f32 = 10.0;
 
 const HEADER_TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0);
 const CARD_TITLE: TextStyle = TextStyle::new(13.0, 550.0).lh(18.0);
@@ -484,7 +486,7 @@ fn build_card<H: SubagentsHost + 'static>(
         .min_w(0.0)
         .padding(12.0)
         .gap(10.0)
-        .radius(10.0)
+        .radius(CARD_RADIUS)
         .fill(p.layer1)
         .border(0.5, card_border)
         .elevate(p.raised)

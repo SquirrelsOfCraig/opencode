@@ -1,9 +1,10 @@
 //! Animated overlay for the **Subagent Monitor** grid:
 //!
 //! 1. **Traveling message packets (`send_message`):** when a visible subagent sends a message to
-//!    another visible subagent, launches a glowing orb with a fading comet trail along a curved
-//!    quadratic Bézier arc (~950 ms, cubic ease-out) followed by a soft expanding arrival pulse
-//!    ring at the target card.
+//!    another visible subagent, pulses the sender card (`from_rect`) with a glowing border and
+//!    launch ring, glides a multi-layered glowing orb with a 14-segment comet trail along a curved
+//!    quadratic Bézier arc (~1,450 ms, quadratic ease-out), and lingers (~950 ms) while pulsing
+//!    the recipient card (`to_rect`) with double concentric ripple rings and fading the arc.
 //! 2. **Active wait links (`wait_agent`):** when a visible subagent has a `Pending` or `Running`
 //!    `wait_agent` call targeting another visible subagent, draws a subtle curved connector with
 //!    an arrowhead and a slow-moving pulsing dot traveling along the curve (30 fps ambient cap).
@@ -12,7 +13,7 @@
 //! When no flights or visible wait links are active, zero animation wakes are scheduled.
 
 use std::collections::VecDeque;
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use opencode_kit::model::{Message, Part, ToolStatus};
 use rune::{Color, El, LineCap, Shape, canvas};
@@ -23,11 +24,13 @@ use super::{MonitorFilter, collect_entries};
 use crate::SubagentsHost;
 
 /// Duration of the message packet flight from sender card to recipient card (ms).
-const FLIGHT_DURATION_MS: i64 = 950;
-/// Duration of the expanding arrival pulse ring after the packet reaches the target card (ms).
-const ARRIVAL_PULSE_MS: i64 = 380;
-/// Arrival pulse starts slightly before `t = 1.0` so the ring blooms seamlessly on impact.
-const ARRIVAL_LEAD_MS: i64 = 180;
+const FLIGHT_DURATION_MS: i64 = 1_450;
+/// Duration of the arrival/linger phase after the packet reaches the target card (ms).
+const ARRIVAL_PULSE_MS: i64 = 950;
+/// Arrival pulse starts slightly before `t = 1.0` so the impact ripples bloom on contact.
+const ARRIVAL_LEAD_MS: i64 = 120;
+/// Fraction of the flight during which the sender launch highlight and ring are visible.
+const LAUNCH_WINDOW: f32 = 0.35;
 /// Recently completed `send_message` calls within this window still trigger on first observation.
 const RECENT_SEND_WINDOW_MS: i64 = 2_500;
 /// Period of the slow pulsing dot traveling along an active `wait_agent` curve (ms).
@@ -506,73 +509,232 @@ fn paint_message_flight(
     let elapsed = (frame_ms - flight.started_ms).max(0) as f32;
     let duration = (flight.duration_ms.max(1)) as f32;
     let raw_t = (elapsed / duration).clamp(0.0, 1.0);
+    // Quadratic ease-out keeps the glide smoothly readable across the full 1.45s flight.
     let inv = 1.0 - raw_t;
-    let t = 1.0 - inv * inv * inv; // Cubic ease-out.
+    let t = 1.0 - inv * inv;
+
+    let pulse_start = duration - ARRIVAL_LEAD_MS as f32;
+    let pulse_span = (ARRIVAL_LEAD_MS + ARRIVAL_PULSE_MS) as f32;
+    let in_arrival = elapsed >= pulse_start;
+    let arrival_t = if in_arrival {
+        ((elapsed - pulse_start) / pulse_span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let arc_fade = if in_arrival { 1.0 - arrival_t * arrival_t } else { 1.0 };
 
     let mut s = std::mem::take(shape);
 
-    // Subtle full guide curve that fades gently after the packet lands.
-    let fade_start = duration - ARRIVAL_LEAD_MS as f32;
-    let arc_fade = 1.0 - ((elapsed - fade_start) / (ARRIVAL_PULSE_MS as f32 + ARRIVAL_LEAD_MS as f32)).clamp(0.0, 1.0);
-    if arc_fade > 0.01 {
-        let guide = sample_quad(p0, ctrl, p2, 0.0, 1.0, 28);
-        s = s.stroke_with(guide, false, 1.5, LineCap::Round, p.info.alpha(0.22 * arc_fade));
-    }
-
-    // Comet trail + bright glowing packet head while in flight.
-    if raw_t < 1.0 {
-        let trail_len = 0.28;
-        let t_start = (t - trail_len).max(0.0);
-        let segs = 8usize;
-        for i in 0..segs {
-            let f0 = i as f32 / segs as f32;
-            let f1 = (i + 1) as f32 / segs as f32;
-            let u0 = t_start + (t - t_start) * f0;
-            let u1 = t_start + (t - t_start) * f1;
-            if u1 - u0 < 1e-4 {
-                continue;
-            }
-            let mid_f = (f0 + f1) * 0.5;
-            let width = 1.2 + 3.2 * mid_f;
-            let alpha = 0.10 + 0.75 * mid_f * mid_f;
-            let color = blend_color(p.info, p.accent, mid_f).alpha(alpha);
-            let seg_pts = sample_quad(p0, ctrl, p2, u0, u1, 4);
-            s = s.stroke_with(seg_pts, false, width, LineCap::Round, color);
-        }
-
-        let head = quad_pt(p0, ctrl, p2, t);
-        s = s
-            .fill(circle_points(head, 11.5, 16), p.accent.alpha(0.20))
-            .fill(circle_points(head, 6.8, 16), p.info.alpha(0.45))
-            .fill(circle_points(head, 3.9, 14), p.accent);
-    }
-
-    // Brief expanding arrival pulse ring on Card B as the packet lands.
-    let pulse_start = duration - ARRIVAL_LEAD_MS as f32;
-    let pulse_span = (ARRIVAL_LEAD_MS + ARRIVAL_PULSE_MS) as f32;
-    if elapsed >= pulse_start {
-        let pt = ((elapsed - pulse_start) / pulse_span).clamp(0.0, 1.0);
-        let inv_p = 1.0 - pt;
-        let eased_p = 1.0 - inv_p * inv_p;
-        let ring_r = 5.0 + 22.0 * eased_p;
-        let ring_w = 2.4 * (1.0 - 0.45 * pt);
-        let ring_alpha = inv_p * 0.78;
-        s = s.stroke_with(
-            circle_points(p2, ring_r, 24),
-            true,
-            ring_w,
-            LineCap::Round,
-            p.accent.alpha(ring_alpha),
+    // 1. Card border highlights under the foreground beam & ripples.
+    let launch_t = (raw_t / LAUNCH_WINDOW).clamp(0.0, 1.0);
+    if raw_t < LAUNCH_WINDOW {
+        let launch_fade = smoothstep_falloff(launch_t);
+        s = paint_card_glow(
+            s, a, blend_color(p.info, p.accent, 0.55), p.info,
+            launch_fade, 0.05 * launch_fade * launch_fade,
         );
-        if inv_p > 0.05 {
-            s = s.fill(
-                circle_points(p2, 4.5 * inv_p + 1.5, 14),
-                p.info.alpha(0.48 * inv_p),
-            );
-        }
+    }
+    if in_arrival {
+        let inv_a = 1.0 - arrival_t;
+        let glow = smoothstep_falloff(arrival_t) * (arrival_t / 0.12).clamp(0.0, 1.0);
+        s = paint_card_glow(
+            s, b, blend_color(p.accent, p.on_fill, 0.25 * inv_a), p.accent,
+            glow, 0.08 * glow * glow,
+        );
+    }
+
+    // 2. Glowing quadratic Bézier arc + directional arrowhead at the destination.
+    s = paint_flight_arc(s, p, p0, ctrl, p2, arc_fade);
+
+    // 3. Expanding launch ring & beacon at origin while launching.
+    if raw_t < LAUNCH_WINDOW {
+        s = paint_launch_ring(s, p, p0, launch_t);
+    }
+
+    // 4. 14-segment tapered comet trail + multi-layered glowing orb head while in flight.
+    if raw_t < 1.0 {
+        s = paint_comet_and_orb(s, p, p0, ctrl, p2, t);
+    }
+
+    // 5. Double concentric expanding ripple rings + landing beacon on Card B.
+    if in_arrival {
+        s = paint_arrival_ripples(s, p, p2, arrival_t);
     }
 
     *shape = s;
+}
+
+fn smoothstep_falloff(t: f32) -> f32 {
+    let inv = (1.0 - t).clamp(0.0, 1.0);
+    inv * inv * (3.0 - 2.0 * inv)
+}
+
+/// Paints a subtle interior flash and multi-layered glowing rounded-rect border around a card.
+fn paint_card_glow(
+    mut shape: Shape,
+    rect: [f32; 4],
+    core: Color,
+    halo: Color,
+    intensity: f32,
+    flash_alpha: f32,
+) -> Shape {
+    if intensity <= 0.01 {
+        return shape;
+    }
+    let radius = super::CARD_RADIUS;
+    if flash_alpha > 0.005 {
+        shape = shape.rounded_rect(rect, radius, core.alpha(flash_alpha));
+    }
+    let outer_rect = [rect[0] - 2.0, rect[1] - 2.0, rect[2] + 4.0, rect[3] + 4.0];
+    let mid_rect = [rect[0] - 0.5, rect[1] - 0.5, rect[2] + 1.0, rect[3] + 1.0];
+    shape
+        .stroke_with(rounded_rect_points(outer_rect, radius + 2.0), true, 7.5, LineCap::Round, halo.alpha(0.28 * intensity))
+        .stroke_with(rounded_rect_points(mid_rect, radius + 0.5), true, 3.6, LineCap::Round, core.alpha(0.46 * intensity))
+        .stroke_with(rounded_rect_points(rect, radius), true, 1.8, LineCap::Round, core.alpha(0.92 * intensity))
+}
+
+fn paint_flight_arc(shape: Shape, p: &Pal, p0: [f32; 2], ctrl: [f32; 2], p2: [f32; 2], arc_fade: f32) -> Shape {
+    if arc_fade <= 0.01 {
+        return shape;
+    }
+    let guide = sample_quad(p0, ctrl, p2, 0.0, 1.0, 32);
+    let beam = blend_color(p.info, p.accent, 0.55);
+    let filament = blend_color(p.accent, p.on_fill, 0.45);
+    let mut s = shape
+        .stroke_with(guide.clone(), false, 8.0, LineCap::Round, p.info.alpha(0.24 * arc_fade))
+        .stroke_with(guide.clone(), false, 2.8, LineCap::Round, beam.alpha(0.84 * arc_fade))
+        .stroke_with(guide, false, 1.2, LineCap::Round, filament.alpha(0.50 * arc_fade));
+
+    // Directional arrowhead at the destination oriented along the arrival tangent (p2 - ctrl).
+    let tx = p2[0] - ctrl[0];
+    let ty = p2[1] - ctrl[1];
+    let tlen = (tx * tx + ty * ty).sqrt();
+    if tlen > 1e-3 {
+        let (ux, uy) = (tx / tlen, ty / tlen);
+        let (px, py) = (-uy, ux);
+        let dart = |tip_off: f32, len: f32, notch_len: f32, half_w: f32| {
+            let tip = [p2[0] + ux * tip_off, p2[1] + uy * tip_off];
+            let base = [tip[0] - ux * len, tip[1] - uy * len];
+            let notch = [tip[0] - ux * notch_len, tip[1] - uy * notch_len];
+            vec![tip, [base[0] + px * half_w, base[1] + py * half_w], notch, [base[0] - px * half_w, base[1] - py * half_w]]
+        };
+        s = s
+            .fill(dart(5.5, 16.0, 11.0, 8.2), p.accent.alpha(0.28 * arc_fade))
+            .fill(dart(3.5, 12.0, 8.5, 6.0), blend_color(p.accent, p.on_fill, 0.25).alpha(0.94 * arc_fade));
+    }
+    s
+}
+
+fn paint_launch_ring(mut shape: Shape, p: &Pal, p0: [f32; 2], launch_t: f32) -> Shape {
+    let inv_l = 1.0 - launch_t;
+    let fade = smoothstep_falloff(launch_t);
+    let expand = 1.0 - inv_l * inv_l;
+    let core = blend_color(p.info, p.accent, 0.55);
+    shape = paint_ring(shape, p0, 6.0 + 24.0 * expand, 2.6 - 1.2 * launch_t, core, p.info, 0.88 * fade);
+    if fade > 0.04 {
+        shape = shape.fill(circle_points(p0, 2.5 + 6.5 * inv_l, 14), p.info.alpha(0.55 * fade));
+    }
+    shape
+}
+
+fn paint_comet_and_orb(mut shape: Shape, p: &Pal, p0: [f32; 2], ctrl: [f32; 2], p2: [f32; 2], t: f32) -> Shape {
+    let trail_len = 0.42;
+    let t_start = (t - trail_len).max(0.0);
+    let segs = 14usize;
+    let hot_accent = blend_color(p.accent, p.on_fill, 0.35);
+    for i in 0..segs {
+        let f0 = i as f32 / segs as f32;
+        let f1 = (i + 1) as f32 / segs as f32;
+        let u0 = t_start + (t - t_start) * f0;
+        let u1 = t_start + (t - t_start) * f1;
+        if u1 - u0 < 1e-4 {
+            continue;
+        }
+        let mid_f = (f0 + f1) * 0.5;
+        let seg_pts = sample_quad(p0, ctrl, p2, u0, u1, 4);
+        let halo_w = 2.0 + 7.5 * mid_f;
+        let halo_a = 0.04 + 0.28 * mid_f * mid_f;
+        let core_w = 1.0 + 4.4 * mid_f;
+        let core_a = 0.12 + 0.84 * mid_f * mid_f;
+        shape = shape
+            .stroke_with(seg_pts.clone(), false, halo_w, LineCap::Round, blend_color(p.info, p.accent, mid_f).alpha(halo_a))
+            .stroke_with(seg_pts, false, core_w, LineCap::Round, blend_color(p.info, hot_accent, mid_f).alpha(core_a));
+    }
+
+    let head = quad_pt(p0, ctrl, p2, t);
+    shape
+        .fill(circle_points(head, 19.0, 22), p.accent.alpha(0.18))
+        .fill(circle_points(head, 10.0, 18), p.info.alpha(0.45))
+        .fill(circle_points(head, 5.5, 16), p.accent)
+        .fill(circle_points(head, 2.5, 12), blend_color(p.accent, p.on_fill, 0.78))
+}
+
+fn paint_arrival_ripples(mut shape: Shape, p: &Pal, p2: [f32; 2], arrival_t: f32) -> Shape {
+    let inv_a = 1.0 - arrival_t;
+    let ease_a = 1.0 - inv_a * inv_a * inv_a;
+    let fade_a = smoothstep_falloff(arrival_t);
+    shape = paint_ring(
+        shape, p2, 6.0 + 34.0 * ease_a, 2.8 - 1.1 * arrival_t,
+        blend_color(p.accent, p.on_fill, 0.30 * inv_a), p.accent, 0.92 * fade_a,
+    );
+
+    if arrival_t > 0.14 {
+        let sub_t = ((arrival_t - 0.14) / 0.86).clamp(0.0, 1.0);
+        let inv_b = 1.0 - sub_t;
+        let ease_b = 1.0 - inv_b * inv_b;
+        let fade_b = smoothstep_falloff(sub_t);
+        shape = paint_ring(shape, p2, 5.0 + 23.0 * ease_b, 2.2 - 0.9 * sub_t, p.info, p.info, 0.84 * fade_b);
+    }
+
+    let beacon_fade = fade_a * (arrival_t / 0.12).clamp(0.0, 1.0);
+    if beacon_fade > 0.02 {
+        shape = shape
+            .fill(circle_points(p2, 4.5 + 11.5 * inv_a, 16), p.accent.alpha(0.32 * beacon_fade))
+            .fill(circle_points(p2, 2.0 + 4.5 * inv_a, 14), blend_color(p.accent, p.on_fill, 0.65).alpha(0.88 * beacon_fade));
+    }
+    shape
+}
+
+fn paint_ring(shape: Shape, center: [f32; 2], radius: f32, width: f32, core: Color, halo: Color, alpha: f32) -> Shape {
+    if alpha <= 0.01 {
+        return shape;
+    }
+    let pts = circle_points(center, radius, 28);
+    shape
+        .stroke_with(pts.clone(), true, width * 2.3, LineCap::Round, halo.alpha(0.28 * alpha))
+        .stroke_with(pts, true, width, LineCap::Round, core.alpha(alpha))
+}
+
+fn rounded_rect_points(rect: [f32; 4], radius: f32) -> Vec<[f32; 2]> {
+    let [x, y, w, h] = rect;
+    if w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
+    let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+    if r <= 0.5 {
+        return vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+    }
+    let corner_steps = 6usize;
+    let corners = [
+        ([x + r, y + r], PI, 1.5 * PI),
+        ([x + w - r, y + r], 1.5 * PI, TAU),
+        ([x + w - r, y + h - r], 0.0, FRAC_PI_2),
+        ([x + r, y + h - r], FRAC_PI_2, PI),
+    ];
+    let mut pts = Vec::with_capacity(4 * (corner_steps + 1));
+    for (center, a0, a1) in corners {
+        for i in 0..=corner_steps {
+            let a = a0 + (a1 - a0) * (i as f32 / corner_steps as f32);
+            let p = [center[0] + r * a.cos(), center[1] + r * a.sin()];
+            if pts.last().is_none_or(|prev: &[f32; 2]| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 0.05) {
+                pts.push(p);
+            }
+        }
+    }
+    if pts.len() > 2 && (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1]) <= 0.05 {
+        pts.pop();
+    }
+    pts
 }
 
 fn lerp_pt(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
