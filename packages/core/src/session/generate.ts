@@ -150,15 +150,18 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       providerID: prepared.model.ref.providerID,
       modelID: prepared.model.ref.id,
     })
-    const send = llm.generate(prepared.prepared.request, prepared.prepared.options).pipe(ModelRetry.retry)
+    const send = ModelRetry.retry(
+      llm.generate(prepared.prepared.request, prepared.prepared.options),
+      prepared.model.retry,
+    )
     // Providers or gateways that only accept tool_choice: "auto" reject named toolChoice (#45953). Fall back once to
     // "auto" with only the output tool offered, nudging the model to call it.
     const response = yield* input.output === undefined
       ? send
       : send.pipe(
           Effect.catchIf(isToolChoiceRejected, () =>
-            llm
-              .generate(
+            ModelRetry.retry(
+              llm.generate(
                 {
                   ...prepared.prepared.request,
                   toolChoice: { type: "auto" },
@@ -168,8 +171,9 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
                   ],
                 },
                 prepared.prepared.options,
-              )
-              .pipe(ModelRetry.retry),
+              ),
+              prepared.model.retry,
+            ),
           ),
         )
     const usage = SessionUsage.record(response.usage, prepared.model.cost)

@@ -1,6 +1,7 @@
 export * as ModelRetry from "./model-retry.js"
 
 import { AIError } from "@opencode/ai/effect"
+import type { Provider } from "@opencode/schema/provider"
 import { Clock, Duration, Effect, Pull, Schedule } from "effect"
 
 interface Input {
@@ -19,21 +20,35 @@ const retryAfter = (input: Input) => {
   return undefined
 }
 
+const DEFAULT_MAX_ATTEMPTS = 10
+const DEFAULT_INITIAL_DELAY_MS = 2_000
+const DEFAULT_MAX_DELAY_MS = 10_000
+const DEFAULT_FACTOR = 2
+
 // Exponential from 2s capped at 10s per gap, for 10 retries: 2, 4, 8, then 10 × 7, about 84s of
 // waiting when every attempt fails (67–101s with jitter). `min` takes the faster schedule, so the
 // cap applies per gap; `max` with `recurs` bounds the count.
-const schedule = Schedule.max([
-  Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced("10 seconds")]),
-  Schedule.recurs(10),
-]).pipe(
-  Schedule.jittered,
-  Schedule.setInputType<Input>(),
-  Schedule.modifyDelay(({ input, duration: delay }) => {
-    const minimum = retryAfter(input)
-    const duration = minimum === undefined ? delay : Duration.max(delay, Duration.millis(minimum))
-    return Effect.succeed(Duration.millis(Math.ceil(Duration.toMillis(duration))))
-  }),
-)
+const makeSchedule = (config?: Provider.Retry) => {
+  const initial = Duration.millis(config?.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS)
+  const cap = Duration.millis(config?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS)
+  const factor = config?.factor ?? DEFAULT_FACTOR
+  const backoff = Schedule.min([Schedule.exponential(initial, factor), Schedule.spaced(cap)])
+  const bounded =
+    config?.maxAttempts === 0
+      ? backoff
+      : Schedule.max([backoff, Schedule.recurs(config?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS)])
+  return bounded.pipe(
+    Schedule.jittered,
+    Schedule.setInputType<Input>(),
+    Schedule.modifyDelay(({ input, duration: delay }) => {
+      const minimum = retryAfter(input)
+      const duration = minimum === undefined ? delay : Duration.max(delay, Duration.millis(minimum))
+      const ms = Math.ceil(Duration.toMillis(duration))
+      const capped = config?.maxDelayMs === undefined ? ms : Math.min(ms, config.maxDelayMs)
+      return Effect.succeed(Duration.millis(capped))
+    }),
+  )
+}
 
 // This machine has no network path to the provider: the host name didn't resolve, or there is no route or interface.
 // While that lasts every attempt fails before reaching the provider, and the outage behind it (a router restart, a
@@ -56,51 +71,65 @@ const CERTIFICATE_FAILURE =
 export const isCertificateFailure = (reason: AIError["reason"]) =>
   reason._tag === "Network" && CERTIFICATE_FAILURE.test(`${reason.code ?? ""} ${reason.message}`)
 
-const unreachableSchedule = Schedule.max([
-  Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced(Duration.millis(UNREACHABLE_GAP_MAX))]),
-  Schedule.during(UNREACHABLE_WINDOW),
-]).pipe(
-  Schedule.jittered,
-  Schedule.setInputType<Input>(),
-  // Jitter scales the capped gap by up to 1.2, so cap it again after.
-  Schedule.modifyDelay(({ duration }) =>
-    Effect.succeed(Duration.millis(Math.min(Math.ceil(Duration.toMillis(duration)), UNREACHABLE_GAP_MAX))),
-  ),
-)
+const makeUnreachableSchedule = (config?: Provider.Retry) => {
+  const initial = Duration.millis(config?.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS)
+  const factor = config?.factor ?? DEFAULT_FACTOR
+  const capMs =
+    config?.maxDelayMs === undefined ? UNREACHABLE_GAP_MAX : Math.min(UNREACHABLE_GAP_MAX, config.maxDelayMs)
+  const backoff = Schedule.min([Schedule.exponential(initial, factor), Schedule.spaced(Duration.millis(capMs))])
+  const bounded =
+    config?.maxAttempts === 0
+      ? backoff
+      : config?.maxAttempts === undefined
+        ? Schedule.max([backoff, Schedule.during(UNREACHABLE_WINDOW)])
+        : Schedule.max([backoff, Schedule.recurs(config.maxAttempts)])
+  return bounded.pipe(
+    Schedule.jittered,
+    Schedule.setInputType<Input>(),
+    // Jitter scales the capped gap by up to 1.2, so cap it again after.
+    Schedule.modifyDelay(({ duration }) =>
+      Effect.succeed(Duration.millis(Math.min(Math.ceil(Duration.toMillis(duration)), capMs))),
+    ),
+  )
+}
 
 // A timed-out attempt already waited minutes before failing, so the general allowance would let a
 // dead provider hold a call for most of an hour. Cap those attempts well below it.
 const MAX_TIMEOUT_RETRIES = 3
 
-export const policy = Effect.gen(function* () {
-  const step = yield* Schedule.toStep(schedule)
-  const unreachable = yield* Schedule.toStep(unreachableSchedule)
-  let attempt = 1
-  let timeouts = 0
-  return (input: Input) =>
-    Effect.gen(function* () {
-      if (isCertificateFailure(input.cause.reason)) return undefined
-      const now = yield* Clock.currentTimeMillis
-      // Unreachable failures don't spend the general allowance, so a flaky link that also drops streams keeps it.
-      const next = yield* (input.retry && isUnreachable(input.cause) ? unreachable : step)(now, input).pipe(
-        Pull.catchDone(() => Effect.succeed(undefined)),
-      )
-      if (!next) return undefined
-      const [, duration] = next
-      attempt++
-      if (input.cause.reason._tag === "Timeout") timeouts++
-      return {
-        attempt,
-        delay: Math.ceil(Duration.toMillis(duration)),
-        retry: input.retry && timeouts <= MAX_TIMEOUT_RETRIES,
-      }
-    })
-})
+export const makePolicy = (config?: Provider.Retry) =>
+  Effect.gen(function* () {
+    const step = yield* Schedule.toStep(makeSchedule(config))
+    const unreachable = yield* Schedule.toStep(makeUnreachableSchedule(config))
+    let attempt = 1
+    let timeouts = 0
+    return (input: Input) =>
+      Effect.gen(function* () {
+        if (isCertificateFailure(input.cause.reason)) return undefined
+        const now = yield* Clock.currentTimeMillis
+        // Unreachable failures don't spend the general allowance, so a flaky link that also drops streams keeps it.
+        const next = yield* (input.retry && isUnreachable(input.cause) ? unreachable : step)(now, input).pipe(
+          Pull.catchDone(() => Effect.succeed(undefined)),
+        )
+        if (!next) return undefined
+        const [, duration] = next
+        attempt++
+        if (input.cause.reason._tag === "Timeout") timeouts++
+        const withinTimeoutBudget = config?.maxAttempts !== undefined || timeouts <= MAX_TIMEOUT_RETRIES
+        return {
+          attempt,
+          delay: Math.ceil(Duration.toMillis(duration)),
+          retry: input.retry && withinTimeoutBudget,
+        }
+      })
+  })
+
+export const policy = makePolicy()
 
 /** Retry a buffered model call from scratch; failed attempts never contribute to its returned output. */
-export const retry = <A, R>(effect: Effect.Effect<A, AIError, R>) =>
+export const retry = <A, R>(effect: Effect.Effect<A, AIError, R>, config?: Provider.Retry) =>
   Effect.gen(function* () {
-    const decide = yield* policy
+    const decide = yield* makePolicy(config)
     while (true) {
       const result = yield* Effect.result(effect)
       if (result._tag === "Success") return result.success

@@ -3,7 +3,7 @@ export * as Provider from "./provider.js"
 import { Effect, Schema } from "effect"
 import { Integration } from "./integration.js"
 import { ProviderCompatibility } from "./model-compatibility.js"
-import { optional, statics } from "./schema.js"
+import { NonNegativeInt, optional, PositiveInt, statics } from "./schema.js"
 import { ephemeral, inventory } from "./event.js"
 
 export const ID = Schema.String.pipe(
@@ -87,6 +87,25 @@ export const Tls = Schema.Struct({
 }).annotate({ identifier: "Provider.Tls" })
 export type Tls = typeof Tls.Type
 
+/** Retry policy for transient failures; omitted fields keep OpenCode's defaults. */
+export const Retry = Schema.Struct({
+  maxAttempts: NonNegativeInt.pipe(optional).annotate({
+    description: "Maximum number of retry attempts. Set to 0 for unlimited retries.",
+  }),
+  initialDelayMs: PositiveInt.pipe(optional).annotate({
+    description: "Base backoff delay in milliseconds before the first retry.",
+  }),
+  maxDelayMs: PositiveInt.pipe(optional).annotate({
+    description: "Maximum backoff delay in milliseconds, including provider-requested Retry-After delays.",
+  }),
+  factor: Schema.Finite.check(Schema.isGreaterThan(0))
+    .pipe(optional)
+    .annotate({
+      description: "Exponential backoff multiplier between consecutive retries.",
+    }),
+}).annotate({ identifier: "Provider.Retry" })
+export type Retry = typeof Retry.Type
+
 // The named fields are the settings OpenCode reads itself; every other key is a provider option for the provider package.
 export const Settings = Schema.StructWithRest(
   Schema.Struct({
@@ -98,6 +117,7 @@ export const Settings = Schema.StructWithRest(
     transport: Transport.pipe(optional),
     encoding: Encoding.pipe(optional),
     tls: Tls.pipe(optional),
+    retry: Retry.pipe(optional),
   }),
   [Schema.Record(Schema.String, Schema.Any)],
 ).annotate({ identifier: "Provider.Settings" })

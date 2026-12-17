@@ -1,5 +1,6 @@
 export * as ConfigProviderV1 from "./provider.js"
 
+import { Provider } from "@opencode/schema/provider"
 import { Schema } from "effect"
 import { PositiveInt } from "../../schema.js"
 
@@ -103,6 +104,9 @@ export const Info = Schema.Struct({
         chunkTimeout: Schema.optional(PositiveInt).annotate({
           description:
             "Timeout in milliseconds between streamed SSE chunks for this provider. If no chunk arrives within this window, the request is aborted.",
+        }),
+        retry: Schema.optional(Provider.Retry).annotate({
+          description: "Retry policy for transient failures on this provider.",
         }),
       }),
       [Schema.Record(Schema.String, Schema.Any)],

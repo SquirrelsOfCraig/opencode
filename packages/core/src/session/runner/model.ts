@@ -67,6 +67,7 @@ export const resolved = (
     readonly limit: Model.Info["limit"]
     readonly compaction?: Provider.Compaction
     readonly transport?: Provider.Transport
+    readonly retry?: Provider.Retry
   },
 ): Resolved => ({
   model,
@@ -81,6 +82,7 @@ export const resolved = (
   limit: options.limit,
   compaction: options.compaction,
   transport: options.transport,
+  retry: options.retry,
 })
 
 const layer = Layer.effect(

@@ -3,6 +3,7 @@ export * as SessionRunnerRetry from "./retry.js"
 import { AIError } from "@opencode/ai/effect"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
+import type { Provider } from "@opencode/schema/provider"
 import { SessionError } from "@opencode/schema/session-error"
 import { Clock, Duration, Effect } from "effect"
 import { Bus } from "../../bus.js"
@@ -27,9 +28,9 @@ export interface Decision {
   readonly delay: number
 }
 
-export const policy = (sessionID: SessionSchema.ID) =>
+export const policy = (sessionID: SessionSchema.ID, config?: Provider.Retry) =>
   Effect.gen(function* () {
-    const decide = yield* ModelRetry.policy
+    const decide = yield* ModelRetry.makePolicy(config)
     return (input: Input) =>
       Effect.gen(function* () {
         const next = yield* decide(input)
@@ -52,9 +53,9 @@ export const policy = (sessionID: SessionSchema.ID) =>
       })
   })
 
-export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID) =>
+export const make = (bus: Bus.Interface, sessionID: SessionSchema.ID, config?: Provider.Retry) =>
   Effect.gen(function* () {
-    const decide = yield* policy(sessionID)
+    const decide = yield* policy(sessionID, config)
     const wait = (input: {
       readonly decision: Decision
       readonly assistantMessageID: SessionMessage.ID

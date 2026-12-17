@@ -132,6 +132,13 @@ export function tls(settings: Readonly<Record<string, unknown>>) {
   return value?.cert && value.key ? value : undefined
 }
 
+const decodeRetry = Schema.decodeUnknownOption(Provider.Retry)
+
+/** Retry policy from provider or model settings; invalid values are dropped. */
+export function retry(settings: Readonly<Record<string, unknown>>) {
+  return Option.getOrUndefined(decodeRetry(settings.retry))
+}
+
 export const Request = Provider.Request
 export type Request = Provider.Request
 
@@ -143,6 +150,9 @@ export type Cache = Provider.Cache
 
 export const Transport = Provider.Transport
 export type Transport = Provider.Transport
+
+export const Retry = Provider.Retry
+export type Retry = Provider.Retry
 
 export const Settings = Provider.Settings
 export type Settings = Provider.Settings

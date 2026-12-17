@@ -42,6 +42,7 @@ const COMPATIBLE_KEYS = new Set([
   "timeout",
   "chunkTimeout",
   "headerTimeout",
+  "retry",
   "disabled",
   "reasoningEffort",
   "textVerbosity",

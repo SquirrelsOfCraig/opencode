@@ -7,6 +7,7 @@ import { Provider } from "@opencode/core/provider"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionRunnerRetry } from "@opencode/core/session/runner/retry"
 import { toSessionError } from "@opencode/core/session/to-session-error"
+import { ConfigProviderOptionsV1 } from "@opencode/core/v1/config/provider-options"
 import { Clock, Duration, Effect } from "effect"
 import { TestClock } from "effect/testing"
 import { it } from "./lib/effect"
@@ -38,6 +39,20 @@ const certificate = new AIError({
     transport: "http",
     operation: "request",
     code: "DEPTH_ZERO_SELF_SIGNED_CERT",
+  }),
+})
+const connReset = new AIError({
+  reason: new AIError.Network({
+    message: "Connection reset by peer",
+    transport: "http",
+    operation: "read",
+    code: "ECONNRESET",
+  }),
+})
+const rateLimited = new AIError({
+  reason: new AIError.RateLimit({
+    message: "Too many requests",
+    retryAfterMs: 60_000,
   }),
 })
 
@@ -115,6 +130,51 @@ describe("SessionRunnerRetry.policy", () => {
       expect(results).toEqual([...Array(10).fill(true), false])
     }),
   )
+
+  it.effect("retries indefinitely with maxAttempts 0 and caps backoff and Retry-After at maxDelayMs", () =>
+    Effect.gen(function* () {
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"), {
+        maxAttempts: 0,
+        initialDelayMs: 1_000,
+        maxDelayMs: 10_000,
+      })
+      for (const cause of [connReset, timeout, rateLimited]) {
+        for (let i = 0; i < 15; i++) {
+          const decision = yield* policy(input(cause))
+          expect(decision.retry).toBe(true)
+          if (decision.retry) expect(decision.delay).toBeLessThanOrEqual(10_000)
+        }
+      }
+    }),
+  )
+
+  it.effect("stops after configured maxAttempts", () =>
+    Effect.gen(function* () {
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"), {
+        maxAttempts: 2,
+        initialDelayMs: 500,
+        maxDelayMs: 1_500,
+        factor: 3,
+      })
+      const first = yield* policy(input(connReset))
+      const second = yield* policy(input(connReset))
+      const third = yield* policy(input(connReset))
+      expect(first.retry).toBe(true)
+      expect(second.retry).toBe(true)
+      expect(third.retry).toBe(false)
+      if (first.retry) expect(first.delay).toBeLessThanOrEqual(1_500)
+      if (second.retry) expect(second.delay).toBeLessThanOrEqual(1_500)
+    }),
+  )
+
+  test("keeps retry in settings instead of body for openai-compatible model options", () => {
+    const result = ConfigProviderOptionsV1.compatibleModel({
+      retry: { maxAttempts: 0, maxDelayMs: 10_000 },
+      dynamic_temperature: true,
+    })
+    expect(result.settings).toEqual({ retry: { maxAttempts: 0, maxDelayMs: 10_000 } })
+    expect(result.body).toEqual({ dynamic_temperature: true })
+  })
 })
 
 describe("ModelRetry.retryOneShot", () => {
