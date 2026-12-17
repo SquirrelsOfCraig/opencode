@@ -11,6 +11,8 @@ mod ownership;
 pub use ownership::job_running;
 pub(crate) use ownership::retire;
 pub mod follow;
+mod reply_dock;
+pub use reply_dock::{ReplyShellEvent, ReplyShells, toggle as toggle_reply_shell};
 pub mod tail;
 pub mod view;
 mod wake;
@@ -63,6 +65,8 @@ pub struct Shells {
     pub activity: Activity,
     /// The timeline consoles' followers.
     pub follow: Followers,
+    /// Expanded running shells in the subagent bottom dock (`reply.rs`).
+    pub reply: ReplyShells,
     /// Per-server running background job trackers (keyed by [`SubagentsHost::server_scope`]).
     pub jobs: BTreeMap<String, JobTracker>,
     /// The work the machine last heard of, so a change is told to it once.
@@ -357,7 +361,9 @@ pub fn apply_reply(host: &mut dyn SubagentsHost, reply: SubagentReply) {
             }
         }
         SubagentReply::FollowOutput { scope, id, generation, attempt, page } => {
-            if !host.shells().follow.shows_any() || !host.same_server_scope(&scope, host.server_scope()) {
+            if !host.shells().follow.is_showing(&scope, &id, generation)
+                || !host.same_server_scope(&scope, host.server_scope())
+            {
                 return;
             }
             let effects = host.shells_mut().follow.landed(&scope, &id, generation, attempt, page);
@@ -502,6 +508,7 @@ pub fn poll(host: &mut dyn SubagentsHost, tx: &mut Tx) -> bool {
         let work_v = work_stamp_parts(host);
         store_stamp(host, |s| &s.work_stamp, work_v);
     }
+    changed |= reply_dock::sync_host(host);
     let follow_v = follow_stamp_parts(host);
     if !stamp_matches(host, |s| &s.follow_stamp, follow_v) {
         let shown = followed(host);
@@ -515,6 +522,7 @@ pub fn poll(host: &mut dyn SubagentsHost, tx: &mut Tx) -> bool {
             if !same_follow {
                 let effects = host.shells_mut().follow.sync(&scope, &shown);
                 run_follow(host, effects);
+                reply_dock::prune_follow_timers(host);
                 let next = if shown.is_empty() {
                     None
                 } else {
@@ -557,12 +565,18 @@ fn assistant_step(m: &Message) -> Option<&Assistant> {
 }
 
 /// The open shell consoles of the open session that read their shell, each
-/// `(shell, directory, running)` (`tools::shell_follow`).
+/// `(shell, directory, running)` (`tools::shell_follow` plus expanded subagent-dock shells).
 fn followed(host: &dyn SubagentsHost) -> Vec<(String, String, bool)> {
     if !host.active_route_matches_server() {
         return Vec::new();
     }
     let Some(id) = host.active_session_id() else { return Vec::new() };
+    let mut out = followed_in_transcript(host, id);
+    reply_dock::append_followed(host, id, &mut out);
+    out
+}
+
+fn followed_in_transcript(host: &dyn SubagentsHost, id: &str) -> Vec<(String, String, bool)> {
     let Some(t) = host.transcript(id) else { return Vec::new() };
     let directory = host.session_info(id).map_or("", |i| i.directory.as_str());
     let scan_into = |from: usize, out: &mut Vec<(usize, usize)>| {

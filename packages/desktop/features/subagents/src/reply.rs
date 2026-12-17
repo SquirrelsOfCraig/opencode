@@ -9,10 +9,10 @@ use opencode_kit::model::{self, SessionInfo};
 use rune::{El, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 use session_view::focus::FocusExt;
-use session_view::palette::Pal;
-use session_view::style::{INSTANT, activity_ring_sized, activity_ring_static};
+use session_view::palette::{Pal, kit};
+use session_view::style::{INSTANT, UI, activity_ring_sized, activity_ring_static};
 
-use crate::{SubagentModel, SubagentsHost, open_parent, run_clock, run_time, subtree_running};
+use crate::{SubagentModel, SubagentsHost, open_parent, run_clock, run_time, shells_view, subtree_running};
 
 /// The open page's session when it's a subagent's.
 pub fn subagent_page(host: &dyn SubagentsHost) -> Option<&SessionInfo> {
@@ -41,6 +41,12 @@ const SUMMARY_FADE: f32 = 18.0;
 /// Minimum width the model name keeps while truncating so it never collapses to 0 pt and leaves
 /// an orphaned variant label beside `·`.
 const MODEL_MIN_W: f32 = 40.0;
+/// Maximum lines kept in an inline subagent-dock shell tail scroller.
+const DOCK_TAIL_LINES: usize = 80;
+/// Maximum height for an inline shell command inside the subagent dock (3 lines at 13/20).
+const DOCK_CMD_MAX_H: f32 = 3.0 * shells_view::COMMAND.line_height;
+/// Maximum height for an inline shell output viewport inside the subagent dock (8 lines at 13/20).
+const DOCK_OUTPUT_MAX_H: f32 = 8.0 * shells_view::COMMAND.line_height;
 
 /// How long the latest run took, or has taken so far: from when it started (`time.busy`), not
 /// from when the session was made, so a follow-up that wakes an old worker counts its own
@@ -129,21 +135,13 @@ pub fn running_list<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> 
                 .children(ms.map(|ms| run_time(format!("sub-script-time-{}", sc.id), ms, crate::ELAPSED, p.faint))),
         );
     }
+    let scope = host.server_scope();
     for sh in &shells {
-        let lead = crate::marks::lead(p, crate::activity::Kind::Shell, Some(p.info));
-        let ms = (sh.started > 0).then(|| (now - sh.started).max(0));
-        rows = rows.child(
-            row()
-                .key(format!("sub-shell-{}", sh.id))
-                .w_full()
-                .h(24.0)
-                .px(6.0)
-                .gap(6.0)
-                .center_y()
-                .child(lead)
-                .child(text(sh.command.clone()).key("label").font(BAR).color(p.muted).truncate_fade().grow(1.0).shrink().min_w(0.0))
-                .children(ms.map(|ms| run_time(format!("sub-shell-time-{}", sh.id), ms, crate::ELAPSED, p.faint))),
-        );
+        let expanded = host
+            .shells()
+            .reply
+            .contains(scope, id, &sh.id, |a, b| host.same_server_scope(a, b));
+        rows = rows.child(build_shell_item(host, p, id, sh, now, expanded));
     }
     Some(
         col()
@@ -156,6 +154,169 @@ pub fn running_list<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> 
             .border(1.0, p.border_muted)
             .child(rows),
     )
+}
+
+fn toggle_shell(host: &mut dyn SubagentsHost, session: &str, shell_id: &str, tx: &mut Tx) {
+    tx.instant();
+    crate::shells::toggle_reply_shell(host, session, shell_id);
+}
+
+fn build_shell_item<H: SubagentsHost + 'static>(
+    host: &H,
+    p: &Pal,
+    session_id: &str,
+    sh: &crate::Shell,
+    now: i64,
+    expanded: bool,
+) -> El {
+    let lead = crate::marks::lead(p, crate::activity::Kind::Shell, Some(p.info));
+    let ms = (sh.started > 0).then(|| (now - sh.started).max(0));
+    let label_text = shells_view::one_line(&sh.command);
+    let chevron = icon(if expanded { &ic::CHEVRON_DOWN } else { &ic::CHEVRON_RIGHT }, 12.0)
+        .key("chevron")
+        .mirror_in_rtl()
+        .color(p.icon_muted)
+        .group_color(p.icon);
+    let sess = session_id.to_owned();
+    let shell_id = sh.id.clone();
+    let trigger = row()
+        .key(format!("sub-shell-{}", sh.id))
+        .role("button")
+        .expanded(expanded)
+        .label(label_text.clone())
+        .w_full()
+        .h(24.0)
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(4.0)
+        .cursor(rune::Cursor::Pointer)
+        .focus_inset(p)
+        .hover(p.row_active)
+        .press(p.pressed)
+        .hover_group_focus()
+        .hover_motion(INSTANT, INSTANT)
+        .on_press(move |s: &mut H, tx: &mut Tx| toggle_shell(s, &sess, &shell_id, tx))
+        .child(lead)
+        .child(
+            text(label_text)
+                .key("label")
+                .dir(rune::Direction::Ltr)
+                .font(BAR)
+                .color(if expanded { p.text } else { p.muted })
+                .group_color(p.text)
+                .truncate_fade()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .children(ms.map(|ms| run_time(format!("sub-shell-time-{}", sh.id), ms, crate::ELAPSED, p.faint)))
+        .child(chevron);
+    col()
+        .key(format!("sub-shell-item-{}", sh.id))
+        .w_full()
+        .child(trigger)
+        .children(expanded.then(|| build_shell_console(host, p, sh)))
+}
+
+fn build_shell_console<H: SubagentsHost + 'static>(host: &H, p: &Pal, sh: &crate::Shell) -> El {
+    let cmd_text = text(sh.command.clone())
+        .key("command")
+        .dir(rune::Direction::Ltr)
+        .font(shells_view::COMMAND)
+        .color(p.text)
+        .wrap_anywhere()
+        .w_full();
+    let cmd_viewport = col().w_full().max_h(DOCK_CMD_MAX_H).min_h(0.0).instant_changes();
+    let cmd_scroll = session_view::scroller::scroller(format!("sub-shell-cmd-scroll-{}", sh.id))
+        .build::<H>(p, cmd_viewport, cmd_text);
+    let stop_btn = build_dock_stop_button::<H>(host, p, &sh.id);
+    let header = row()
+        .key(format!("sub-shell-cmd-{}", sh.id))
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(8.0)
+        .items_start()
+        .child(col().grow(1.0).shrink().min_w(0.0).child(cmd_scroll))
+        .child(stop_btn);
+    let rule = el()
+        .key("rule")
+        .w_full()
+        .h(session_view::scroller::border_width(0.5))
+        .fill(p.border_muted);
+    let body = match host
+        .shells()
+        .follow
+        .output(&sh.id)
+        .and_then(|raw| shells_view::clean_tail(raw, DOCK_TAIL_LINES))
+    {
+        Some(tail) => text(tail)
+            .key("tail")
+            .dir(rune::Direction::Ltr)
+            .font(shells_view::COMMAND)
+            .color(p.muted)
+            .wrap_anywhere()
+            .w_full(),
+        None => text("Waiting for output\u{2026}").key("empty").font(UI).color(p.faint),
+    };
+    let output_box = col().w_full().max_h(DOCK_OUTPUT_MAX_H).min_h(0.0).instant_changes();
+    let output_inner = col().w_full().px(10.0).child(body);
+    let output_scroll = session_view::scroller::scroller(format!("sub-shell-output-{}", sh.id))
+        .stick_bottom()
+        .build::<H>(p, output_box, output_inner);
+    let console_card = col()
+        .w_full()
+        .radius(6.0)
+        .fill(p.bg_base)
+        .border(0.5, p.border_muted)
+        .border_layout()
+        .child(header)
+        .child(rule)
+        .child(col().key(format!("sub-shell-output-wrap-{}", sh.id)).w_full().py(6.0).child(output_scroll));
+    col()
+        .key(format!("sub-shell-console-{}", sh.id))
+        .w_full()
+        .px(6.0)
+        .pt(2.0)
+        .pb(4.0)
+        .child(console_card)
+}
+
+fn build_dock_stop_button<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> El {
+    let stopping = shells_view::is_stopping(host, id);
+    let words = if stopping {
+        opencode_i18n::t!("session.activity.shell.stopping")
+    } else {
+        opencode_i18n::t!("session.activity.shell.stop")
+    };
+    let tip = opencode_i18n::t!("session.running.stop.shell");
+    let base = row()
+        .key(format!("sub-shell-stop-{id}"))
+        .role("button")
+        .label(words)
+        .help(tip)
+        .h(20.0)
+        .px(6.0)
+        .gap(4.0)
+        .center_y()
+        .radius(4.0);
+    if stopping {
+        return base
+            .fill(p.hover)
+            .disabled(true)
+            .busy(true)
+            .child(rune_kit::Loader::new().size(12.0).build(&kit(p)))
+            .child(text(words).font(shells_view::STOP).color(p.muted).single_line());
+    }
+    let stop_id = id.to_owned();
+    base.fill(p.danger.alpha(0.12))
+        .focus_default(p)
+        .hover(p.danger.alpha(0.20))
+        .press(p.pressed)
+        .hover_motion(INSTANT, INSTANT)
+        .child(text(words).font(shells_view::STOP).color(p.danger).single_line())
+        .on_press(move |s: &mut H, tx: &mut Tx| shells_view::request_stop(s, stop_id.clone(), crate::activity::Kind::Shell, tx))
 }
 
 fn back_to_parent(host: &mut dyn SubagentsHost, tx: &mut Tx) {

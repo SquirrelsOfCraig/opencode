@@ -33,6 +33,7 @@ impl Shells {
         let mut total = self
             .follow
             .heap_bytes()
+            .saturating_add(self.reply.heap_bytes())
             .saturating_add(self.running.capacity().saturating_mul(size_of::<Shell>()))
             .saturating_add(self.running.iter().fold(0usize, |a, sh| a.saturating_add(shell_bytes(sh))))
             .saturating_add(vec_strings_bytes(&self.running_scopes))

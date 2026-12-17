@@ -37,6 +37,7 @@ features/settings/src/pages/providers.rs | Pointer | 2 | Console's provider togg
 features/office/src/sheet/mod.rs | Pointer | 1 | a link in a cell: packages/gui-plugins/src/microsoft-office/spreadsheet.tsx:870
 crates/session-view/src/images/mod.rs | Pointer | 1 | a failed tool-result image retry tile: packages/session-ui/src/components/message-part.css:821 pointer
 crates/session-view/src/media/tools.rs | Pointer | 1 | a failed tool-result image retry tile (gallery_for_tool): packages/session-ui/src/components/message-part.css:821 pointer
+features/subagents/src/reply.rs | Pointer | 1 | subagent dock running shell row disclosure toggle: ours only (no official counterpart); interactive row expands live shell console
 
 # Other cursors official has
 crates/opencode-ui/src/widgets.rs | ZoomIn | 1 | reply and file Mermaid cards and rendered Markdown file images opening the lightbox: packages/session-ui/src/components/markdown.css:604 zoom-in

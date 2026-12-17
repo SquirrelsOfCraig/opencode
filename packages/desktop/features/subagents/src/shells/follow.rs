@@ -98,6 +98,15 @@ impl Followers {
         self.entries.iter().any(|(_, e)| matches!(e, Entry::Shown { .. }))
     }
 
+    /// Whether shell `id` is currently shown on `scope` in `generation`.
+    pub fn is_showing(&self, scope: &str, id: &str, generation: u64) -> bool {
+        self.entries.iter().any(|((s, k), e)| {
+            s.as_str() == scope
+                && k == id
+                && matches!(e, Entry::Shown { generation: g, .. } if *g == generation)
+        })
+    }
+
     /// The consoles showing now on `scope`, each `(shell, directory, running)`: new ones start
     /// following, gone or other-server ones stop, and a shell that started or stopped running
     /// tells its follower.

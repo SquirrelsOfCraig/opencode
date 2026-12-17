@@ -22,7 +22,7 @@ const CODE_INSET: f32 = 10.0;
 const OUTPUT_PAD: f32 = 8.0;
 
 /// The Stop pill's word: 11 pt medium, on the run time's line.
-const STOP: rune::TextStyle = rune::TextStyle::new(11.0, 530.0).lh(16.0);
+pub(crate) const STOP: rune::TextStyle = rune::TextStyle::new(11.0, 530.0).lh(16.0);
 /// A named agent's badge face (`popover::badge`): 11 pt medium, 4 pt in, a 0.5 pt ring.
 const BADGE: rune::TextStyle = rune::TextStyle::new(11.0, 530.0).lh(11.0);
 /// How long a first press on Stop waits for the second, on the panel's whole-second clock.
@@ -93,7 +93,7 @@ pub(crate) fn stop_on_delete(host: &mut dyn SubagentsHost, key: &str, kind: Kind
 }
 
 /// Whether row `key` has a Stop in flight on the active server scope.
-fn is_stopping(host: &dyn SubagentsHost, key: &str) -> bool {
+pub(crate) fn is_stopping(host: &dyn SubagentsHost, key: &str) -> bool {
     let scope = host.server_scope();
     host.shells().activity.is_stopping_in(scope, key, |a, b| host.same_server_scope(a, b))
 }
@@ -257,7 +257,7 @@ fn select_shell(host: &mut dyn SubagentsHost, shell: Shell, tx: &mut Tx) {
     dispatch(host, Event::Selected(shell));
 }
 
-fn request_stop(host: &mut dyn SubagentsHost, key: String, kind: Kind, tx: &mut Tx) {
+pub(crate) fn request_stop(host: &mut dyn SubagentsHost, key: String, kind: Kind, tx: &mut Tx) {
     tx.instant();
     dispatch(host, Event::StopRequested { key, kind });
 }
@@ -451,17 +451,44 @@ fn shell_content(sh: &Shell, phase: Phase, read: &tail::Text) -> DetailContent<'
         Phase::Ended(e) => Some(e.completed),
         _ => None,
     };
-    // The output's last lines, escape codes gone and carriage returns as breaks.
-    let clean = strip_ansi(&read.output).replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = clean.trim_end().split('\n').collect();
-    let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
     DetailContent {
         title: opencode_i18n::t!("ui.tool.shell"),
         started: sh.started,
         completed,
-        body: (!tail.trim().is_empty()).then_some(tail),
+        body: clean_tail(&read.output, TAIL_LINES),
         empty_label: opencode_i18n::t!("session.activity.shell.empty"),
     }
+}
+
+/// Strips ANSI escapes, normalizes line endings, and keeps up to the trailing `max_lines` of output.
+pub(crate) fn clean_tail(raw: &str, max_lines: usize) -> Option<String> {
+    if max_lines == 0 {
+        return None;
+    }
+    const MAX_TAIL_BYTES: usize = 16 * 1024;
+    let slice = if raw.len() > MAX_TAIL_BYTES {
+        let cut = raw.ceil_char_boundary(raw.len() - MAX_TAIL_BYTES);
+        raw[cut..].find('\n').map_or(&raw[cut..], |nl| &raw[cut + nl + 1..])
+    } else {
+        raw
+    };
+    let stripped = session_view::tools::strip_ansi(slice);
+    let clean = if stripped.contains('\r') {
+        stripped.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        stripped.into_owned()
+    };
+    let trimmed = clean.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let start = trimmed
+        .match_indices('\n')
+        .rev()
+        .nth(max_lines - 1)
+        .map_or(0, |(i, _)| i + 1);
+    let tail = &trimmed[start..];
+    (!tail.trim().is_empty()).then(|| tail.to_owned())
 }
 
 fn build_detail_sections(host: &dyn SubagentsHost, p: &Pal, content: DetailContent<'_>, back: El, status: El, command_h: f32) -> (El, El, El) {
@@ -516,38 +543,4 @@ fn build_panel_frame(knobs: &Knobs, p: &Pal, id: &str, label: &'static str, head
         .transition(session_view::popover::motion::transition(knobs, rune::Side::Top, rune::Align::Start))
         .child(header)
         .child(col().key("shell-output").w_full().mt(4.0).py(OUTPUT_PAD).radius(6.0).fill(p.bg_base).child(output))
-}
-
-/// `stripAnsi`: CSI and OSC sequences and lone escapes out.
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('[') => {
-                while let Some(&n) = it.peek() {
-                    it.next();
-                    if ('@'..='~').contains(&n) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                while let Some(n) = it.next() {
-                    if n == '\u{7}' || (n == '\u{1b}' && it.peek() == Some(&'\\')) {
-                        if n == '\u{1b}' {
-                            it.next();
-                        }
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
 }
