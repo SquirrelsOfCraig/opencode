@@ -6,7 +6,7 @@ pub mod overlay;
 mod preview;
 
 use opencode_kit::model::{SessionInfo, ToolStatus, Transcript};
-use rune::{Color, El, TextStyle, Tx, col, el, row, text};
+use rune::{Anim, Color, Curve, Easing, El, TextStyle, Transition, Tx, col, el, row, text};
 use session_view::focus::FocusExt;
 use session_view::palette::{Elevate as _, Pal};
 use session_view::style::{INSTANT, UI, activity_ring_sized, activity_ring_static};
@@ -20,6 +20,16 @@ pub const MAX_HYDRATED: usize = 16;
 
 /// Maximum number of cards rendered in the monitor grid.
 const MAX_CARDS: usize = 36;
+/// Outer padding around the monitor card grid (pt).
+const GRID_PAD: f32 = 16.0;
+/// Horizontal and vertical spacing between monitor cards (pt).
+const GRID_GAP: f32 = 12.0;
+/// Duration of the crisp cubic-out slide when cards rearrange across grid cells (s).
+const CARD_SLIDE_SECS: f32 = 0.20;
+/// Duration of a card's entrance fade (s).
+const CARD_ENTER_SECS: f32 = 0.18;
+/// Duration of a card's exit fade (s).
+const CARD_EXIT_SECS: f32 = 0.14;
 /// Corner radius shared between monitor cards and overlay card-highlight glows.
 pub(super) const CARD_RADIUS: f32 = 10.0;
 
@@ -50,6 +60,9 @@ pub struct MonitorState {
     pub hydrated: Vec<String>,
     /// Dedicated 1 Hz whole-second clock for elapsed timers in the monitor window.
     pub clock_sec: Option<i64>,
+    /// Previous visible card order (bounded by `MAX_CARDS`) used to trigger animated slides on
+    /// server-driven rearrangements without animating unrelated ticks.
+    pub last_order: Vec<String>,
     /// Live animated overlay state for `send_message` packets and `wait_agent` links.
     pub overlay: overlay::OverlayState,
 }
@@ -85,6 +98,15 @@ pub fn select_hydration_targets(host: &dyn SubagentsHost, filter: MonitorFilter)
     entries
         .into_iter()
         .take(MAX_HYDRATED)
+        .map(|e| e.info.id.to_string())
+        .collect()
+}
+
+/// Returns visible card session IDs in exact display order (matches [`view`]).
+pub fn visible_order(host: &dyn SubagentsHost, filter: MonitorFilter) -> Vec<String> {
+    collect_entries(host, MonitorFilter::All)
+        .into_iter()
+        .filter(|e| filter == MonitorFilter::All || e.is_main || e.running || e.held)
         .map(|e| e.info.id.to_string())
         .collect()
 }
@@ -288,6 +310,16 @@ pub fn view<H: SubagentsHost + 'static>(host: &H, p: &Pal, width: f32) -> El {
     let all_entries = collect_entries(host, MonitorFilter::All);
     let total_count = all_entries.len();
     let running_count = all_entries.iter().filter(|e| e.running).count();
+    let mut active_ctx = CtxTotal::default();
+    let mut all_ctx = CtxTotal::default();
+    for entry in &all_entries {
+        let transcript = host.monitor_transcript(entry.info.id.as_str());
+        let (ctx, max) = entry_ctx_pair(host, entry.info, transcript);
+        all_ctx.add(ctx, max);
+        if entry.is_main || entry.running || entry.held {
+            active_ctx.add(ctx, max);
+        }
+    }
     let visible: Vec<Entry<'_>> = match filter {
         MonitorFilter::All => all_entries,
         MonitorFilter::Active => all_entries
@@ -296,7 +328,7 @@ pub fn view<H: SubagentsHost + 'static>(host: &H, p: &Pal, width: f32) -> El {
             .collect(),
     };
 
-    let header = build_header::<H>(p, filter, running_count, total_count);
+    let header = build_header::<H>(p, filter, running_count, total_count, active_ctx, all_ctx);
     let body = if visible.is_empty() {
         build_empty_state::<H>(p, filter, total_count)
     } else {
@@ -305,7 +337,7 @@ pub fn view<H: SubagentsHost + 'static>(host: &H, p: &Pal, width: f32) -> El {
             .monitor_state()
             .and_then(|m| m.clock_sec)
             .map_or_else(|| host.now_ms(), |sec| sec * 1000);
-        let grid = build_card_grid::<H>(host, p, &visible, cols, clock_ms);
+        let grid = build_card_grid::<H>(host, p, &visible, cols, width, clock_ms);
         session_view::scroller::scroller("subagent-monitor-scroll")
             .build::<H>(
                 p,
@@ -343,6 +375,8 @@ fn build_header<H: SubagentsHost + 'static>(
     filter: MonitorFilter,
     running_count: usize,
     total_count: usize,
+    active_ctx: CtxTotal,
+    all_ctx: CtxTotal,
 ) -> El {
     let summary = if running_count > 0 {
         format!("{running_count} running \u{00b7} {total_count} total")
@@ -352,10 +386,12 @@ fn build_header<H: SubagentsHost + 'static>(
         "Idle".to_owned()
     };
     let dot_color = if running_count > 0 { p.success } else { p.faint };
+    let ctx_pill = build_ctx_pill(p, filter, active_ctx, all_ctx);
 
     let left = row()
         .key("monitor-header-left")
         .gap(10.0)
+        .flex_wrap()
         .center_y()
         .grow(1.0)
         .shrink()
@@ -373,7 +409,8 @@ fn build_header<H: SubagentsHost + 'static>(
                 .border(0.5, p.border_muted)
                 .child(status_dot(dot_color, 6.0))
                 .child(text(summary).key("summary").font(ELAPSED).color(p.muted).single_line()),
-        );
+        )
+        .children(ctx_pill);
 
     let toggle = row()
         .key("monitor-filter-toggle")
@@ -433,7 +470,11 @@ fn filter_button<H: SubagentsHost + 'static>(
                 .single_line(),
         )
         .on_press(move |s: &mut H, tx: &mut Tx| {
-            tx.instant();
+            if s.reduced_motion() || s.software_decorative_reduced() {
+                tx.instant();
+            } else {
+                tx.animated();
+            }
             if let Some(m) = s.monitor_state_mut()
                 && m.filter != target
             {
@@ -490,7 +531,11 @@ fn build_empty_state<H: SubagentsHost + 'static>(p: &Pal, filter: MonitorFilter,
                 .hover_motion(INSTANT, INSTANT)
                 .child(text(format!("Show all {total_count}")).font(UI).color(p.text).single_line())
                 .on_press(|s: &mut H, tx: &mut Tx| {
-                    tx.instant();
+                    if s.reduced_motion() || s.software_decorative_reduced() {
+                        tx.instant();
+                    } else {
+                        tx.animated();
+                    }
                     if let Some(m) = s.monitor_state_mut() {
                         m.filter = MonitorFilter::All;
                     }
@@ -500,14 +545,40 @@ fn build_empty_state<H: SubagentsHost + 'static>(p: &Pal, filter: MonitorFilter,
     box_el
 }
 
+fn card_slide_anim(reduced: bool) -> Anim {
+    if reduced {
+        Anim::INSTANT
+    } else {
+        Curve::tween(CARD_SLIDE_SECS, Easing::cubic(0.22, 1.0, 0.36, 1.0)).into()
+    }
+}
+
 fn build_card_grid<H: SubagentsHost + 'static>(
     host: &H,
     p: &Pal,
     entries: &[Entry<'_>],
     cols: usize,
+    fallback_width: f32,
     clock_ms: i64,
 ) -> El {
-    let mut grid = col().key("monitor-grid").w_full().padding(16.0).gap(12.0);
+    // Keep all cards as direct children of one wrapping flex row so cross-row moves retain the
+    // same element identity (`monitor-grid/monitor-card-{id}`) and slide smoothly along X and Y.
+    let grid_w = rune::memo::layout_size(overlay::MONITOR_GRID_KEY)
+        .filter(|&[w, _]| w > 0.0)
+        .map_or(fallback_width, |[w, _]| w);
+    let inner_w = (grid_w - GRID_PAD * 2.0).max(0.0);
+    let col_count = cols.max(1);
+    let card_w = ((inner_w - GRID_GAP * ((col_count - 1) as f32)) / col_count as f32 - 0.01).max(0.0);
+    let reduced = host.reduced_motion() || host.software_decorative_reduced();
+    let slide_anim = card_slide_anim(reduced);
+
+    let mut grid = row()
+        .key(overlay::MONITOR_GRID_KEY)
+        .w_full()
+        .flex_wrap()
+        .items_stretch()
+        .padding(GRID_PAD)
+        .gap(GRID_GAP);
     if host
         .monitor_state()
         .is_some_and(|m| m.overlay.needs_layout_key(overlay::MONITOR_GRID_KEY))
@@ -516,20 +587,8 @@ fn build_card_grid<H: SubagentsHost + 'static>(
             overlay::note_element_layout(s, overlay::MONITOR_GRID_KEY, rect, tx);
         });
     }
-    for (row_idx, chunk) in entries.chunks(cols).enumerate() {
-        let mut r = row()
-            .key(format!("monitor-row-{row_idx}"))
-            .w_full()
-            .gap(12.0)
-            .items_stretch();
-        for entry in chunk {
-            r = r.child(build_card::<H>(host, p, entry, clock_ms));
-        }
-        // Pad incomplete final row with invisible equal-flex spacers so cards keep uniform width.
-        for pad_idx in chunk.len()..cols {
-            r = r.child(el().key(format!("monitor-pad-{row_idx}-{pad_idx}")).grow(1.0).shrink().min_w(0.0));
-        }
-        grid = grid.child(r);
+    for entry in entries {
+        grid = grid.child(build_card::<H>(host, p, entry, card_w, slide_anim, reduced, clock_ms));
     }
     grid.children(overlay::build_overlay(host, p))
 }
@@ -538,6 +597,9 @@ fn build_card<H: SubagentsHost + 'static>(
     host: &H,
     p: &Pal,
     entry: &Entry<'_>,
+    card_w: f32,
+    slide_anim: Anim,
+    reduced: bool,
     clock_ms: i64,
 ) -> El {
     let id = entry.info.id.as_str();
@@ -633,8 +695,7 @@ fn build_card<H: SubagentsHost + 'static>(
         .key(format!("monitor-card-{id}"))
         .role("button")
         .label(format!("{title} ({badge_label})"))
-        .grow(1.0)
-        .shrink()
+        .w(card_w)
         .min_w(0.0)
         .padding(12.0)
         .gap(10.0)
@@ -646,12 +707,23 @@ fn build_card<H: SubagentsHost + 'static>(
         .press(p.pressed)
         .focus_default(p)
         .hover_motion(INSTANT, INSTANT)
+        .frame_motion(slide_anim)
         .child(header)
         .child(body)
         .on_press(move |s: &mut H, tx: &mut Tx| {
             tx.instant();
             s.open_monitored_subagent(&open_id, tx);
         });
+    if reduced {
+        card = card.transition(Transition::none());
+    } else {
+        card = card
+            .transition(Transition::opacity())
+            .transition_motion(
+                Curve::tween(CARD_ENTER_SECS, Easing::EASE_OUT),
+                Curve::tween(CARD_EXIT_SECS, Easing::EASE_IN),
+            );
+    }
     if host
         .monitor_state()
         .is_some_and(|m| m.overlay.needs_layout_key(id))
@@ -941,26 +1013,106 @@ fn status_badge(
     }
 }
 
-fn subagent_ctx_label(
+fn build_ctx_pill(
+    p: &Pal,
+    filter: MonitorFilter,
+    active_ctx: CtxTotal,
+    all_ctx: CtxTotal,
+) -> Option<El> {
+    let active_str = active_ctx.format_value();
+    let all_str = all_ctx.format_value();
+    let mut pill = row()
+        .key("monitor-ctx-pill")
+        .h(22.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(11.0)
+        .fill(p.layer1)
+        .border(0.5, p.border_muted);
+    match (active_str, all_str) {
+        (Some(active), Some(all)) if active != all => {
+            let active_color = if filter == MonitorFilter::Active { p.text } else { p.muted };
+            let all_color = if filter == MonitorFilter::All { p.text } else { p.muted };
+            pill = pill
+                .child(text("Active").font(ELAPSED).color(p.faint).single_line())
+                .child(text(active).key("ctx-active").font(ELAPSED).color(active_color).single_line())
+                .child(text("\u{00b7}").font(ELAPSED).color(p.faint).single_line())
+                .child(text("All").font(ELAPSED).color(p.faint).single_line())
+                .child(text(all).key("ctx-all").font(ELAPSED).color(all_color).single_line());
+            Some(pill)
+        }
+        (Some(same), Some(_)) => {
+            Some(pill.child(text(same).key("ctx-total").font(ELAPSED).color(p.muted).single_line()))
+        }
+        (Some(active), None) => Some(
+            pill.child(text("Active").font(ELAPSED).color(p.faint).single_line())
+                .child(text(active).key("ctx-active").font(ELAPSED).color(p.text).single_line()),
+        ),
+        (None, Some(all)) => Some(
+            pill.child(text("All").font(ELAPSED).color(p.faint).single_line())
+                .child(text(all).key("ctx-all").font(ELAPSED).color(p.muted).single_line()),
+        ),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct CtxTotal {
+    used: u64,
+    max: u64,
+    has_used: bool,
+    has_max: bool,
+}
+
+impl CtxTotal {
+    fn add(&mut self, ctx: Option<u64>, max: Option<u64>) {
+        if let Some(c) = ctx {
+            self.used = self.used.saturating_add(c);
+            self.has_used = true;
+        }
+        if let Some(m) = max {
+            self.max = self.max.saturating_add(m);
+            self.has_max = true;
+        }
+    }
+
+    fn format_value(self) -> Option<String> {
+        match (self.has_used, self.has_max) {
+            (true, true) => Some(format!(
+                "{}/{} ctx",
+                session_view::compaction::compact(self.used),
+                session_view::compaction::compact(self.max)
+            )),
+            (true, false) => Some(format!("{} ctx", session_view::compaction::compact(self.used))),
+            (false, true) => Some(format!("0/{} ctx", session_view::compaction::compact(self.max))),
+            (false, false) => None,
+        }
+    }
+}
+
+fn entry_ctx_pair(
     host: &dyn SubagentsHost,
     info: &SessionInfo,
     transcript: Option<&Transcript>,
-) -> Option<String> {
+) -> (Option<u64>, Option<u64>) {
     let live_ctx = host.subagent_context(&info.id);
     let ctx = transcript
         .and_then(|t| context::messages_context(&t.messages, info.revert()))
         .or(live_ctx);
     let max_ctx = host.subagent_context_limit(&info.id);
-    match (ctx, max_ctx) {
-        (Some(c), Some(m)) => Some(format!(
-            "{}/{} ctx",
-            session_view::compaction::compact(c),
-            session_view::compaction::compact(m)
-        )),
-        (Some(c), None) => Some(format!("{} ctx", session_view::compaction::compact(c))),
-        (None, Some(m)) => Some(format!("0/{} ctx", session_view::compaction::compact(m))),
-        (None, None) => None,
-    }
+    (ctx, max_ctx)
+}
+
+fn subagent_ctx_label(
+    host: &dyn SubagentsHost,
+    info: &SessionInfo,
+    transcript: Option<&Transcript>,
+) -> Option<String> {
+    let (ctx, max_ctx) = entry_ctx_pair(host, info, transcript);
+    let mut total = CtxTotal::default();
+    total.add(ctx, max_ctx);
+    total.format_value()
 }
 
 fn format_elapsed(entry: &Entry<'_>, clock_ms: i64) -> Option<String> {

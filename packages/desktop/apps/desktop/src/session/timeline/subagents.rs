@@ -593,6 +593,21 @@ fn poll_monitor(s: &mut App, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(ms));
     }
 
+    let next_order = monitor::visible_order(s, filter);
+    if s.kernel.slots.untracked(&MONITOR_STATE).last_order != next_order {
+        let had_prev = !s.kernel.slots.untracked(&MONITOR_STATE).last_order.is_empty();
+        let nonempty = !next_order.is_empty();
+        s.kernel.slots.get_mut(&MONITOR_STATE).last_order = next_order;
+        if had_prev
+            && nonempty
+            && !s.software_decorative_reduced()
+            && !*s.appearance_state.reduced_motion
+        {
+            tx.animated();
+        }
+        changed = true;
+    }
+
     let targets = monitor::select_hydration_targets(s, filter);
     if s.kernel.slots.untracked(&MONITOR_STATE).hydrated != targets {
         s.kernel.slots.get_mut(&MONITOR_STATE).hydrated = targets.clone();
