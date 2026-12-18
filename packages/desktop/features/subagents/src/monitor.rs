@@ -152,7 +152,7 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
             added_main = true;
         }
     }
-    if !added_main && filter == MonitorFilter::All {
+    if !added_main {
         if let Some(info) = all
             .iter()
             .filter(|s| s.parent.is_none() && s.archived().is_none())
@@ -186,11 +186,7 @@ pub fn view<H: SubagentsHost + 'static>(host: &H, p: &Pal, width: f32) -> El {
         MonitorFilter::All => all_entries,
         MonitorFilter::Active => all_entries
             .into_iter()
-            .filter(|e| {
-                e.running
-                    || held_for_flight(host, &e.info.id)
-                    || (e.is_main && crate::subtree_running(host, &e.info.id))
-            })
+            .filter(|e| e.is_main || e.running || held_for_flight(host, &e.info.id))
             .collect(),
     };
 
