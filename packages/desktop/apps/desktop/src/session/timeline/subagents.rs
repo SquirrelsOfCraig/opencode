@@ -448,6 +448,17 @@ impl SubagentsHost for App {
         let _ = crate::windows::open_subagent_monitor_window(self);
     }
 
+    fn monitor_ready(&self) -> bool {
+        if self.live() {
+            !crate::launch::waiting(self)
+                && crate::windows::peer::joined(self)
+                && rune::Tracked::untracked(&self.stops).active_sync.synced()
+        } else {
+            !rune::Tracked::untracked(&self.sessions).is_empty()
+                || !self.fixture_run.playback.is_empty()
+        }
+    }
+
     fn monitor_state(&self) -> Option<&MonitorState> {
         Some(self.kernel.slots.get(&MONITOR_STATE))
     }
@@ -478,13 +489,46 @@ pub(crate) fn monitor_wants_transcript(s: &App, id: &str) -> bool {
         && s.session_untracked(id).is_some_and(|info| info.archived().is_none())
 }
 
+/// Records a live `session.created` child hint on the Subagent Monitor window.
+pub(crate) fn note_monitor_created(s: &mut App, child_id: &str, parent_id: &str) {
+    if !s.window.is_subagent_monitor() {
+        return;
+    }
+    let now_ms = *s.now_ms;
+    monitor::overlay::note_created(
+        &mut s.kernel.slots.get_mut(&MONITOR_STATE).overlay,
+        child_id,
+        parent_id,
+        now_ms,
+    );
+}
+
 fn poll_monitor(s: &mut App, tx: &mut Tx) -> bool {
     if !s.window.is_subagent_monitor() {
         return false;
     }
     let filter = s.kernel.slots.untracked(&MONITOR_STATE).filter;
-    let targets = monitor::select_hydration_targets(s, filter);
     let mut changed = false;
+
+    let overlay_snap = monitor::overlay::scan(s, filter, *s.now_ms, s.software_decorative_reduced());
+    let overlay_fx = match monitor::overlay::skip_step(
+        &s.kernel.slots.untracked(&MONITOR_STATE).overlay,
+        &overlay_snap,
+    ) {
+        Some(fx) => fx,
+        None => monitor::overlay::step(
+            &mut s.kernel.slots.get_mut(&MONITOR_STATE).overlay,
+            monitor::overlay::OverlayEvent::Sync(overlay_snap),
+        ),
+    };
+    if overlay_fx.changed {
+        changed = true;
+    }
+    if let Some(ms) = overlay_fx.wake_after_ms {
+        tx.wake_after(std::time::Duration::from_millis(ms));
+    }
+
+    let targets = monitor::select_hydration_targets(s, filter);
     if s.kernel.slots.untracked(&MONITOR_STATE).hydrated != targets {
         s.kernel.slots.get_mut(&MONITOR_STATE).hydrated = targets.clone();
         changed = true;
@@ -505,20 +549,6 @@ fn poll_monitor(s: &mut App, tx: &mut Tx) -> bool {
         }
         let rem_ms = (1000 - now_ms.rem_euclid(1000)).clamp(16, 1000) as u64;
         tx.wake_after(std::time::Duration::from_millis(rem_ms));
-    }
-    let overlay_snap = monitor::overlay::scan(s, filter, *s.now_ms, s.software_decorative_reduced());
-    let overlay_fx = match monitor::overlay::skip_step(&s.kernel.slots.untracked(&MONITOR_STATE).overlay, &overlay_snap) {
-        Some(fx) => fx,
-        None => monitor::overlay::step(
-            &mut s.kernel.slots.get_mut(&MONITOR_STATE).overlay,
-            monitor::overlay::OverlayEvent::Sync(overlay_snap),
-        ),
-    };
-    if overlay_fx.changed {
-        changed = true;
-    }
-    if let Some(ms) = overlay_fx.wake_after_ms {
-        tx.wake_after(std::time::Duration::from_millis(ms));
     }
     changed
 }

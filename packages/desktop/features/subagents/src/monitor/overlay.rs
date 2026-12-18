@@ -20,13 +20,15 @@ use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use opencode_kit::model::{Message, Part, ToolStatus};
-use rune::{Color, El, LineCap, Shape, canvas};
+use rune::{Color, El, LineCap, Shape, Tx, canvas};
 use rustc_hash::FxHashSet;
 use session_view::palette::Pal;
 
 use super::{MonitorFilter, collect_entries};
 use crate::SubagentsHost;
 
+/// Key of the card grid container used to align overlay canvas coordinates and layout readiness.
+pub(super) const MONITOR_GRID_KEY: &str = "monitor-grid";
 /// Duration of the message packet flight from sender card to recipient card (ms).
 const FLIGHT_DURATION_MS: i64 = 1_450;
 /// Duration of the arrival/linger phase after the packet reaches the target card (ms).
@@ -37,6 +39,12 @@ const ARRIVAL_LEAD_MS: i64 = 120;
 const LAUNCH_WINDOW: f32 = 0.35;
 /// Recently completed `send_message` calls within this window still trigger on first observation.
 const RECENT_SEND_WINDOW_MS: i64 = 2_500;
+/// Maximum time a flight waits for its endpoint cards to lay out before expiring cleanly (ms).
+const MAX_LAYOUT_WAIT_MS: i64 = 5_000;
+/// Maximum buffered `session.created` hints retained before `scan`/`step` settles them.
+const MAX_PENDING_CREATED: usize = 64;
+/// Retention window for pending `session.created` hints awaiting ancestor `SessionInfo` sync (ms).
+const PENDING_CREATED_TTL_MS: i64 = 15_000;
 /// Period of the slow pulsing dot traveling along an active `wait_agent` curve (ms).
 const WAIT_PULSE_PERIOD_MS: i64 = 2_200;
 /// Frame interval while message packets are actively flying (~60 fps).
@@ -77,6 +85,37 @@ pub enum FlightKind {
     Spawn,
 }
 
+/// Explicit timing phase of an animated flight between two monitor cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlightTiming {
+    /// Waiting for `monitor-grid` and both endpoint cards to report non-zero layout bounds so the
+    /// comet does not burn its duration before a newly mounted card lays out.
+    AwaitingLayout { queued_ms: i64 },
+    /// Both endpoint cards are laid out; the comet animates for `duration_ms` from `started_ms`.
+    Active { started_ms: i64 },
+}
+
+/// Explicit baseline phase for seeding pre-existing subagents once live session sync completes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SpawnBaseline {
+    #[default]
+    WaitingReady,
+    Ready { baseline_ms: i64, max_child_created_ms: i64 },
+}
+
+impl SpawnBaseline {
+    const fn is_ready(self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCreated {
+    child_id: String,
+    parent_id: String,
+    noted_ms: i64,
+}
+
 /// One active animated packet traveling between two visible monitor cards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageFlight {
@@ -84,7 +123,7 @@ pub struct MessageFlight {
     pub call_id: String,
     pub from_id: String,
     pub to_id: String,
-    pub started_ms: i64,
+    pub timing: FlightTiming,
     pub duration_ms: i64,
 }
 
@@ -107,8 +146,10 @@ pub struct OverlayState {
     /// Bounded set of observed spawned subagent session IDs so each triggers at most one flight.
     seen_spawns: FxHashSet<String>,
     seen_spawn_order: VecDeque<String>,
-    /// Whether the initial monitor scan has seeded `seen_spawns` with pre-existing subagents.
-    spawn_baseline_done: bool,
+    /// Explicit baseline establishment state (waits until live sync/peer join completes).
+    spawn_baseline: SpawnBaseline,
+    /// Live `session.created` hints observed while the monitor window is open.
+    pending_created: Vec<PendingCreated>,
     /// Bounded set of session IDs whose transcripts have already been baseline-scanned.
     scanned_sessions: FxHashSet<String>,
     /// Bounded set of session IDs kept in the `Active` grid while any flight is animating, so
@@ -116,6 +157,9 @@ pub struct OverlayState {
     held_ids: FxHashSet<String>,
     /// Locked grid slot order while flights are active so cards never re-sort mid-flight.
     pinned_order: Vec<String>,
+    /// Element keys (`MONITOR_GRID_KEY` or card session IDs) that have laid out with non-zero
+    /// bounds while one or more flights are in [`FlightTiming::AwaitingLayout`].
+    layout_ready: FxHashSet<String>,
 }
 
 impl OverlayState {
@@ -130,6 +174,91 @@ impl OverlayState {
     pub fn pin_rank(&self, id: &str) -> Option<usize> {
         self.pinned_order.iter().position(|pinned| pinned == id)
     }
+
+    /// Whether `key` (`MONITOR_GRID_KEY` or a card session ID) is still needed to start one or
+    /// more [`FlightTiming::AwaitingLayout`] flights.
+    pub(super) fn needs_layout_key(&self, key: &str) -> bool {
+        if self.layout_ready.contains(key) {
+            return false;
+        }
+        self.flights.iter().any(|f| {
+            matches!(f.timing, FlightTiming::AwaitingLayout { .. })
+                && (key == MONITOR_GRID_KEY || f.from_id == key || f.to_id == key)
+        })
+    }
+
+    fn record_layout_ready(&mut self, key: &str, now_ms: i64) -> bool {
+        if !self.needs_layout_key(key) {
+            return false;
+        }
+        self.layout_ready.insert(key.to_owned());
+        let mut promoted = false;
+        if self.layout_ready.contains(MONITOR_GRID_KEY) {
+            for flight in &mut self.flights {
+                if matches!(flight.timing, FlightTiming::AwaitingLayout { .. })
+                    && self.layout_ready.contains(&flight.from_id)
+                    && self.layout_ready.contains(&flight.to_id)
+                {
+                    flight.timing = FlightTiming::Active { started_ms: now_ms };
+                    promoted = true;
+                }
+            }
+        }
+        prune_layout_ready(self);
+        promoted
+    }
+}
+
+/// Records non-zero laid-out bounds for `monitor-grid` or a `monitor-card-{id}` endpoint while any
+/// flight is waiting for its cards to mount, promoting ready flights cleanly on Frame 0/1.
+pub(super) fn note_element_layout<H: SubagentsHost + 'static>(
+    host: &mut H,
+    key: &str,
+    rect: [f32; 4],
+    tx: &mut Tx,
+) {
+    if rect[2] <= 0.0
+        || rect[3] <= 0.0
+        || !host
+            .monitor_state()
+            .is_some_and(|m| m.overlay.needs_layout_key(key))
+    {
+        tx.live_only();
+        return;
+    }
+    let now_ms = host.now_ms();
+    let Some(state) = host.monitor_state_mut() else {
+        tx.live_only();
+        return;
+    };
+    if state.overlay.record_layout_ready(key, now_ms) {
+        tx.wake_after(std::time::Duration::from_millis(FLIGHT_FRAME_MS));
+    }
+}
+
+/// Records a live `session.created` child session hint on the Subagent Monitor window.
+pub fn note_created(state: &mut OverlayState, child_id: &str, parent_id: &str, now_ms: i64) {
+    if child_id.is_empty()
+        || parent_id.is_empty()
+        || child_id == parent_id
+        || state.seen_spawns.contains(child_id)
+    {
+        return;
+    }
+    if let Some(existing) = state.pending_created.iter_mut().find(|p| p.child_id == child_id) {
+        existing.parent_id.clear();
+        existing.parent_id.push_str(parent_id);
+        existing.noted_ms = now_ms;
+        return;
+    }
+    while state.pending_created.len() >= MAX_PENDING_CREATED {
+        state.pending_created.remove(0);
+    }
+    state.pending_created.push(PendingCreated {
+        child_id: child_id.to_owned(),
+        parent_id: parent_id.to_owned(),
+        noted_ms: now_ms,
+    });
 }
 
 /// Side effects returned by [`step`] for the host poll loop to execute.
@@ -149,11 +278,17 @@ struct ObservedSend {
     live_or_recent: bool,
 }
 
-/// A subagent session with a visible parent observed in the monitor grid.
+#[derive(Clone, Copy)]
+enum SpawnSource {
+    Session { created: i64, updated: i64, is_running: bool, recent_created: bool },
+    ToolCall { live_or_recent: bool },
+}
+
+/// A newly spawned child subagent observed from `sessions` metadata or a `subagent`/`task` call.
 struct ObservedSpawn {
     child_id: String,
     parent_id: String,
-    recent: bool,
+    source: SpawnSource,
 }
 
 /// Grid card metadata captured during [`scan`] to lock initial order when a flight launches.
@@ -170,13 +305,14 @@ struct GridCard {
 pub struct OverlaySnapshot {
     now_ms: i64,
     reduced_motion: bool,
+    monitor_ready: bool,
     filter: MonitorFilter,
+    known_ids: FxHashSet<String>,
     visible_ids: FxHashSet<String>,
     grid_cards: Vec<GridCard>,
     wait_links: Vec<WaitLink>,
     sends: Vec<ObservedSend>,
     spawns: Vec<ObservedSpawn>,
-    baseline_seed_spawns: Vec<String>,
     scanned_now: Vec<String>,
 }
 
@@ -185,14 +321,15 @@ pub enum OverlayEvent {
     Sync(OverlaySnapshot),
 }
 
-/// Scans currently visible monitor cards and their hydrated transcripts for active `wait_agent`
-/// links and recent/live `send_message` calls.
+/// Scans currently visible monitor cards, active/recent transcripts, and all child sessions for
+/// active `wait_agent` links, `send_message` flights, and newly spawned subagents.
 pub fn scan(
     host: &dyn SubagentsHost,
     filter: MonitorFilter,
     now_ms: i64,
     reduced_motion: bool,
 ) -> OverlaySnapshot {
+    let monitor_ready = host.monitor_ready();
     let sessions = host.monitor_sessions();
     let known_ids: FxHashSet<String> = sessions
         .iter()
@@ -205,6 +342,7 @@ pub fn scan(
     let mut grid_cards = Vec::with_capacity(all_entries.len());
     let mut scan_sessions = Vec::new();
     let mut scan_ids = FxHashSet::default();
+    let overlay_ref = host.monitor_state().map(|m| &m.overlay);
 
     for e in &all_entries {
         let active = e.is_main || e.running || e.held;
@@ -233,9 +371,9 @@ pub fn scan(
         });
     }
 
-    // In Active mode, also scan sessions that just went idle within RECENT_SEND_WINDOW_MS so a
-    // final `send_message` or spawn right before stopping still triggers a flight and holds the
-    // card visible until the animation finishes.
+    // In Active mode, also scan sessions that just went idle within RECENT_SEND_WINDOW_MS or already
+    // had their transcript hydrated/scanned so a final `send_message` or `subagent` spawn right
+    // before stopping (even with clock skew) still triggers cleanly and holds the card visible.
     if filter == MonitorFilter::Active {
         for s in sessions {
             if s.archived().is_some() || scan_ids.contains(s.id.as_str()) {
@@ -245,52 +383,52 @@ pub fn scan(
                 .idle
                 .get()
                 .unwrap_or_else(|| s.updated.max(s.created));
-            if ended_at > 0 && now_ms.saturating_sub(ended_at) <= RECENT_SEND_WINDOW_MS {
-                scan_ids.insert(s.id.as_str());
+            let recently_ended =
+                ended_at > 0 && now_ms.saturating_sub(ended_at) <= RECENT_SEND_WINDOW_MS;
+            let hydrated_scanned = host.monitor_transcript(&s.id).is_some()
+                && overlay_ref.is_some_and(|o| o.scanned_sessions.contains(s.id.as_str()));
+            if (recently_ended || hydrated_scanned) && scan_ids.insert(s.id.as_str()) {
                 scan_sessions.push(s);
             }
         }
     }
-
-    let baseline_seed_spawns = if host
-        .monitor_state()
-        .is_none_or(|m| !m.overlay.spawn_baseline_done)
-    {
-        let mut seeds: Vec<(i64, String)> = sessions
-            .iter()
-            .filter(|s| s.parent.is_some() && s.archived().is_none())
-            .filter(|s| s.created <= 0 || now_ms.saturating_sub(s.created) > RECENT_SEND_WINDOW_MS)
-            .map(|s| (s.updated.max(s.created), s.id.to_string()))
-            .collect();
-        if seeds.len() > MAX_SEEN_SPAWNS {
-            seeds.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            seeds.drain(..seeds.len() - MAX_SEEN_SPAWNS);
-        }
-        seeds.into_iter().map(|(_, id)| id).collect()
-    } else {
-        Vec::new()
-    };
 
     let mut wait_links: Vec<WaitLink> = Vec::new();
     let mut sends: Vec<ObservedSend> = Vec::new();
     let mut spawns: Vec<ObservedSpawn> = Vec::new();
     let mut scanned_now: Vec<String> = Vec::new();
 
+    // Scan ALL non-archived child sessions directly (independent of `Active` filter or `MAX_CARDS`)
+    // so `session.created` arriving before `session.execution.started`, non-running newly created
+    // children, and nested subagents past card 36 still launch their green spawn animation.
+    for info in sessions {
+        if info.archived().is_some() {
+            continue;
+        }
+        let child_id = info.id.as_str();
+        let Some(parent_id) = info.parent.as_deref() else {
+            continue;
+        };
+        if parent_id.is_empty() || parent_id == child_id || !known_ids.contains(parent_id) {
+            continue;
+        }
+        let is_running = super::is_running(host, child_id) || super::is_waiting(host, child_id);
+        let recent_created = info.created > 0
+            && now_ms.saturating_sub(info.created) <= RECENT_SEND_WINDOW_MS;
+        spawns.push(ObservedSpawn {
+            child_id: child_id.to_owned(),
+            parent_id: parent_id.to_owned(),
+            source: SpawnSource::Session {
+                created: info.created,
+                updated: info.updated,
+                is_running,
+                recent_created,
+            },
+        });
+    }
+
     for info in scan_sessions {
         let from_id = info.id.as_str();
-        if let Some(parent_id) = info.parent.as_deref()
-            && parent_id != from_id
-            && known_ids.contains(parent_id)
-            && known_ids.contains(from_id)
-        {
-            let recent = info.created > 0
-                && now_ms.saturating_sub(info.created) <= RECENT_SEND_WINDOW_MS;
-            spawns.push(ObservedSpawn {
-                child_id: from_id.to_owned(),
-                parent_id: parent_id.to_owned(),
-                recent,
-            });
-        }
         let Some(transcript) = host.monitor_transcript(from_id) else {
             continue;
         };
@@ -357,6 +495,30 @@ pub fn scan(
                         to_id: to_id.to_owned(),
                         live_or_recent,
                     });
+                } else if matches!(name, "subagent" | "task") {
+                    if tool.status == ToolStatus::Error {
+                        continue;
+                    }
+                    let summary = tool.payload.summary();
+                    // Only calls creating a new subagent (without `input.sessionID`) trigger a
+                    // spawn flight; continuing an existing child carries `input.sessionID`.
+                    if summary.input_session_id().is_some() {
+                        continue;
+                    }
+                    let Some(child_id) = summary
+                        .meta_session_id()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != from_id && known_ids.contains(*s))
+                    else {
+                        continue;
+                    };
+                    let live_or_recent = matches!(tool.status, ToolStatus::Pending | ToolStatus::Running)
+                        || (step_ts > 0 && now_ms.saturating_sub(step_ts) <= RECENT_SEND_WINDOW_MS);
+                    spawns.push(ObservedSpawn {
+                        child_id: child_id.to_owned(),
+                        parent_id: from_id.to_owned(),
+                        source: SpawnSource::ToolCall { live_or_recent },
+                    });
                 }
             }
         }
@@ -368,13 +530,14 @@ pub fn scan(
     OverlaySnapshot {
         now_ms,
         reduced_motion,
+        monitor_ready,
         filter,
+        known_ids,
         visible_ids,
         grid_cards,
         wait_links,
         sends,
         spawns,
-        baseline_seed_spawns,
         scanned_now,
     }
 }
@@ -383,12 +546,27 @@ pub fn scan(
 /// Returns `Some(wake_after_ms)` if no state mutation is needed (with optional remaining sleep
 /// until the next 30 fps ambient frame), or `None` when [`step`] must run.
 pub fn skip_step(state: &OverlayState, snap: &OverlaySnapshot) -> Option<OverlayEffects> {
+    if !snap.monitor_ready
+        && state.phase == OverlayPhase::Idle
+        && state.flights.is_empty()
+        && state.wait_links.is_empty()
+    {
+        return Some(OverlayEffects::default());
+    }
     let has_new_send = snap.sends.iter().any(|s| !state.seen_sends.contains(&s.call_id));
-    let has_new_spawn = !state.spawn_baseline_done
-        || snap.spawns.iter().any(|s| !state.seen_spawns.contains(&s.child_id));
+    let baseline_pending = snap.monitor_ready && !state.spawn_baseline.is_ready();
+    let has_new_spawn = baseline_pending
+        || snap.spawns.iter().any(|s| !state.seen_spawns.contains(&s.child_id))
+        || state.pending_created.iter().any(|p| {
+            !state.seen_spawns.contains(&p.child_id)
+                && snap.known_ids.contains(&p.parent_id)
+                && snap.known_ids.contains(&p.child_id)
+        });
     let has_new_scan = snap.scanned_now.iter().any(|id| !state.scanned_sessions.contains(id));
     let needs_release = state.flights.is_empty()
-        && (!state.held_ids.is_empty() || !state.pinned_order.is_empty());
+        && (!state.held_ids.is_empty()
+            || !state.pinned_order.is_empty()
+            || !state.layout_ready.is_empty());
     if has_new_send
         || has_new_spawn
         || has_new_scan
@@ -435,10 +613,20 @@ pub fn step(state: &mut OverlayState, event: OverlayEvent) -> OverlayEffects {
     let prev_held_len = state.held_ids.len();
     let prev_pinned_len = state.pinned_order.len();
 
-    // 1. Prune only flights whose full flight + arrival-pulse span has elapsed. Never drop a
-    //    flight early just because an endpoint stopped running or left `visible_ids`.
+    // 1. Prune flights whose full flight + arrival-pulse span elapsed, whose endpoints vanished,
+    //    or that waited past MAX_LAYOUT_WAIT_MS without mounting.
     state.flights.retain(|f| {
-        now_ms < f.started_ms.saturating_add(f.duration_ms).saturating_add(ARRIVAL_PULSE_MS)
+        if !snap.known_ids.contains(&f.from_id) || !snap.known_ids.contains(&f.to_id) {
+            return false;
+        }
+        match f.timing {
+            FlightTiming::AwaitingLayout { queued_ms } => {
+                now_ms.saturating_sub(queued_ms) < MAX_LAYOUT_WAIT_MS
+            }
+            FlightTiming::Active { started_ms } => {
+                now_ms < started_ms.saturating_add(f.duration_ms).saturating_add(ARRIVAL_PULSE_MS)
+            }
+        }
     });
 
     // 2. Record newly observed `send_message` calls and launch flights for live/recent or
@@ -456,58 +644,153 @@ pub fn step(state: &mut OverlayState, event: OverlayEvent) -> OverlayEffects {
         );
         let already_scanned = state.scanned_sessions.contains(&send.from_id);
         if (send.live_or_recent || already_scanned) && state.flights.len() < MAX_ACTIVE_FLIGHTS {
+            let timing = initial_flight_timing(state, &send.from_id, &send.to_id, now_ms);
             state.flights.push(MessageFlight {
                 kind: FlightKind::Message,
                 call_id: send.call_id,
                 from_id: send.from_id,
                 to_id: send.to_id,
-                started_ms: now_ms,
+                timing,
                 duration_ms: FLIGHT_DURATION_MS,
             });
             launched = true;
         }
     }
 
-    // 2b. Seed baseline existing subagents (excluding brand-new `<2.5s` spawns) on first scan,
-    //     and launch green spawn flights for newly spawned subagents with known parents.
-    if !state.spawn_baseline_done {
-        for id in snap.baseline_seed_spawns {
-            record_seen(&mut state.seen_spawns, &mut state.seen_spawn_order, MAX_SEEN_SPAWNS, id);
+    // 2b. Establish initial pre-existing child baseline only once live sync is ready, then emit
+    //     at most one green spawn flight per newly created/spawned child session.
+    state
+        .pending_created
+        .retain(|p| !state.seen_spawns.contains(&p.child_id) && now_ms.saturating_sub(p.noted_ms) < PENDING_CREATED_TTL_MS);
+
+    let pending_children: FxHashSet<String> = state
+        .pending_created
+        .iter()
+        .map(|p| p.child_id.clone())
+        .collect();
+
+    if snap.monitor_ready && !state.spawn_baseline.is_ready() {
+        let mut baseline_seeds: Vec<(i64, String)> = Vec::new();
+        let mut max_child_created_ms = 0i64;
+        let mut recent_ids: FxHashSet<String> = pending_children.clone();
+
+        for spawn in &snap.spawns {
+            if let SpawnSource::Session { created, updated, recent_created, .. } = spawn.source {
+                max_child_created_ms = max_child_created_ms.max(updated.max(created));
+                if recent_created {
+                    recent_ids.insert(spawn.child_id.clone());
+                }
+            }
         }
         for spawn in &snap.spawns {
-            if !spawn.recent {
+            if !recent_ids.contains(&spawn.child_id) {
+                let ts = match spawn.source {
+                    SpawnSource::Session { created, updated, .. } => updated.max(created),
+                    SpawnSource::ToolCall { .. } => 0,
+                };
+                baseline_seeds.push((ts, spawn.child_id.clone()));
+            }
+        }
+        if baseline_seeds.len() > MAX_SEEN_SPAWNS {
+            baseline_seeds.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            baseline_seeds.drain(..baseline_seeds.len() - MAX_SEEN_SPAWNS);
+        }
+        for (_, id) in baseline_seeds {
+            record_seen(&mut state.seen_spawns, &mut state.seen_spawn_order, MAX_SEEN_SPAWNS, id);
+        }
+        state.spawn_baseline = SpawnBaseline::Ready { baseline_ms: now_ms, max_child_created_ms };
+    }
+
+    if let SpawnBaseline::Ready { baseline_ms, max_child_created_ms } = state.spawn_baseline {
+        // Pass 1: Launch all qualifying newly-spawned subagents before seeding non-qualifying ones,
+        // so `Session` and `ToolCall` observations for the same child are order-independent.
+        for spawn in &snap.spawns {
+            if state.seen_spawns.contains(&spawn.child_id) {
+                continue;
+            }
+            let noted_created = pending_children.contains(&spawn.child_id);
+            let should_launch = noted_created
+                || match spawn.source {
+                    SpawnSource::Session { created, is_running, recent_created, .. } => {
+                        recent_created
+                            || is_running
+                            || (created > 0
+                                && (created >= baseline_ms.saturating_sub(RECENT_SEND_WINDOW_MS)
+                                    || (max_child_created_ms > 0 && created > max_child_created_ms)))
+                    }
+                    SpawnSource::ToolCall { live_or_recent } => {
+                        live_or_recent || state.scanned_sessions.contains(&spawn.parent_id)
+                    }
+                };
+            if should_launch {
                 record_seen(
                     &mut state.seen_spawns,
                     &mut state.seen_spawn_order,
                     MAX_SEEN_SPAWNS,
                     spawn.child_id.clone(),
                 );
+                if state.flights.len() < MAX_ACTIVE_FLIGHTS {
+                    let timing = initial_flight_timing(state, &spawn.parent_id, &spawn.child_id, now_ms);
+                    state.flights.push(MessageFlight {
+                        kind: FlightKind::Spawn,
+                        call_id: format!("spawn:{}", spawn.child_id),
+                        from_id: spawn.parent_id.clone(),
+                        to_id: spawn.child_id.clone(),
+                        timing,
+                        duration_ms: FLIGHT_DURATION_MS,
+                    });
+                    launched = true;
+                }
             }
         }
-        state.spawn_baseline_done = true;
-    }
-    for spawn in snap.spawns {
-        if state.seen_spawns.contains(&spawn.child_id) {
-            continue;
+
+        // Also handle any resolved `session.created` hints whose `parent_id` & `child_id` exist in
+        // `known_ids` even if `SessionInfo.parent` was momentarily unset.
+        let resolved_created: Vec<(String, String)> = state
+            .pending_created
+            .iter()
+            .filter(|p| {
+                !state.seen_spawns.contains(&p.child_id)
+                    && snap.known_ids.contains(&p.child_id)
+                    && snap.known_ids.contains(&p.parent_id)
+            })
+            .map(|p| (p.child_id.clone(), p.parent_id.clone()))
+            .collect();
+        for (child_id, parent_id) in resolved_created {
+            if state.seen_spawns.contains(&child_id) {
+                continue;
+            }
+            record_seen(&mut state.seen_spawns, &mut state.seen_spawn_order, MAX_SEEN_SPAWNS, child_id.clone());
+            if state.flights.len() < MAX_ACTIVE_FLIGHTS {
+                let timing = initial_flight_timing(state, &parent_id, &child_id, now_ms);
+                state.flights.push(MessageFlight {
+                    kind: FlightKind::Spawn,
+                    call_id: format!("spawn:{child_id}"),
+                    from_id: parent_id,
+                    to_id: child_id,
+                    timing,
+                    duration_ms: FLIGHT_DURATION_MS,
+                });
+                launched = true;
+            }
         }
-        record_seen(
-            &mut state.seen_spawns,
-            &mut state.seen_spawn_order,
-            MAX_SEEN_SPAWNS,
-            spawn.child_id.clone(),
-        );
-        if state.flights.len() < MAX_ACTIVE_FLIGHTS {
-            state.flights.push(MessageFlight {
-                kind: FlightKind::Spawn,
-                call_id: format!("spawn:{}", spawn.child_id),
-                from_id: spawn.parent_id,
-                to_id: spawn.child_id,
-                started_ms: now_ms,
-                duration_ms: FLIGHT_DURATION_MS,
-            });
-            launched = true;
+
+        // Pass 2: Seed remaining historical child backfills (e.g. `Incoming::Children` when
+        // opening an old session in Main) without firing fake green spawns.
+        for spawn in snap.spawns {
+            if !state.seen_spawns.contains(&spawn.child_id) {
+                record_seen(
+                    &mut state.seen_spawns,
+                    &mut state.seen_spawn_order,
+                    MAX_SEEN_SPAWNS,
+                    spawn.child_id,
+                );
+            }
         }
+        state.pending_created.retain(|p| !state.seen_spawns.contains(&p.child_id));
     }
+
+    prune_layout_ready(state);
 
     // 3. Hold all participating and active-grid cards (plus their slot order) until every flight
     //    is 100% complete, then release cleanly.
@@ -558,6 +841,33 @@ pub fn step(state: &mut OverlayState, event: OverlayEvent) -> OverlayEffects {
         || state.pinned_order.len() != prev_pinned_len
         || state.phase != prev_phase;
     OverlayEffects { changed, wake_after_ms }
+}
+
+fn initial_flight_timing(state: &OverlayState, from_id: &str, to_id: &str, now_ms: i64) -> FlightTiming {
+    if state.layout_ready.contains(MONITOR_GRID_KEY)
+        && state.layout_ready.contains(from_id)
+        && state.layout_ready.contains(to_id)
+    {
+        FlightTiming::Active { started_ms: now_ms }
+    } else {
+        FlightTiming::AwaitingLayout { queued_ms: now_ms }
+    }
+}
+
+fn prune_layout_ready(state: &mut OverlayState) {
+    if state
+        .flights
+        .iter()
+        .any(|f| matches!(f.timing, FlightTiming::AwaitingLayout { .. }))
+    {
+        return;
+    }
+    if !state.layout_ready.is_empty() {
+        state.layout_ready.clear();
+        if state.layout_ready.capacity() > MAX_HELD_IDS {
+            state.layout_ready.shrink_to(0);
+        }
+    }
 }
 
 fn sync_held_and_order(state: &mut OverlayState, filter: MonitorFilter, grid_cards: &[GridCard]) {
@@ -671,7 +981,21 @@ pub(super) fn build_overlay(host: &dyn SubagentsHost, p: &Pal) -> Option<El> {
     {
         return None;
     }
-    let [gx, gy, gw, gh] = rune::memo::window_layout("monitor-grid")?;
+    // Eagerly read `monitor-grid` and every active endpoint card BEFORE returning on any `None` so
+    // Rune registers all layout keys on Pass 0 and settles the entire set in one retry (`PASSES = 2`).
+    let grid_rect = rune::memo::window_layout(MONITOR_GRID_KEY);
+    let link_rects: Vec<Option<([f32; 4], [f32; 4])>> = state
+        .wait_links
+        .iter()
+        .map(|link| read_card_pair(&link.from_id, &link.to_id))
+        .collect();
+    let flight_rects: Vec<Option<([f32; 4], [f32; 4])>> = state
+        .flights
+        .iter()
+        .map(|flight| read_card_pair(&flight.from_id, &flight.to_id))
+        .collect();
+
+    let [gx, gy, gw, gh] = grid_rect?;
     if gw <= 0.0 || gh <= 0.0 {
         return None;
     }
@@ -685,18 +1009,22 @@ pub(super) fn build_overlay(host: &dyn SubagentsHost, p: &Pal) -> Option<El> {
     let mut shape = Shape::new();
     let mut painted = false;
 
-    for link in &state.wait_links {
-        if let Some((a, b)) = card_pair_local(gx, gy, &link.from_id, &link.to_id) {
-            paint_wait_link(&mut shape, p, a, b, frame_ms, reduced_motion);
-            painted = true;
-        }
+    for pair in link_rects.into_iter().flatten() {
+        let (a, b) = local_card_pair(gx, gy, pair);
+        paint_wait_link(&mut shape, p, a, b, frame_ms, reduced_motion);
+        painted = true;
     }
 
-    for flight in &state.flights {
-        if let Some((a, b)) = card_pair_local(gx, gy, &flight.from_id, &flight.to_id) {
-            paint_message_flight(&mut shape, p, a, b, flight, frame_ms);
-            painted = true;
-        }
+    for (flight, pair) in state.flights.iter().zip(flight_rects) {
+        let FlightTiming::Active { started_ms } = flight.timing else {
+            continue;
+        };
+        let Some(pair) = pair else {
+            continue;
+        };
+        let (a, b) = local_card_pair(gx, gy, pair);
+        paint_message_flight(&mut shape, p, a, b, flight, started_ms, frame_ms);
+        painted = true;
     }
 
     if !painted {
@@ -715,13 +1043,18 @@ pub(super) fn build_overlay(host: &dyn SubagentsHost, p: &Pal) -> Option<El> {
     )
 }
 
-fn card_pair_local(gx: f32, gy: f32, from_id: &str, to_id: &str) -> Option<([f32; 4], [f32; 4])> {
-    let a = rune::memo::window_layout(&format!("monitor-card-{from_id}"))?;
-    let b = rune::memo::window_layout(&format!("monitor-card-{to_id}"))?;
+fn read_card_pair(from_id: &str, to_id: &str) -> Option<([f32; 4], [f32; 4])> {
+    let a = rune::memo::window_layout(&format!("monitor-card-{from_id}"));
+    let b = rune::memo::window_layout(&format!("monitor-card-{to_id}"));
+    let (a, b) = (a?, b?);
     if a[2] <= 0.0 || a[3] <= 0.0 || b[2] <= 0.0 || b[3] <= 0.0 {
         return None;
     }
-    Some(([a[0] - gx, a[1] - gy, a[2], a[3]], [b[0] - gx, b[1] - gy, b[2], b[3]]))
+    Some((a, b))
+}
+
+fn local_card_pair(gx: f32, gy: f32, (a, b): ([f32; 4], [f32; 4])) -> ([f32; 4], [f32; 4]) {
+    ([a[0] - gx, a[1] - gy, a[2], a[3]], [b[0] - gx, b[1] - gy, b[2], b[3]])
 }
 
 /// Computes quadratic Bézier endpoints `(p0, ctrl, p2)` anchored softly inside Card A and Card B
@@ -849,13 +1182,14 @@ fn paint_message_flight(
     a: [f32; 4],
     b: [f32; 4],
     flight: &MessageFlight,
+    started_ms: i64,
     frame_ms: i64,
 ) {
     let Some(arc @ (p0, _, p2)) = arc_between(a, b) else {
         return;
     };
     let colors = FlightPalette::for_kind(p, flight.kind);
-    let elapsed = (frame_ms - flight.started_ms).max(0) as f32;
+    let elapsed = (frame_ms - started_ms).max(0) as f32;
     let duration = (flight.duration_ms.max(1)) as f32;
     let raw_t = (elapsed / duration).clamp(0.0, 1.0);
     // Quadratic ease-out keeps the glide smoothly readable across the full 1.45s flight.

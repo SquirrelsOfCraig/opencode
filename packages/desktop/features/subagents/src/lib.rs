@@ -268,6 +268,7 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
 
     fn can_open_subagent_monitor(&self) -> bool { false }
     fn open_subagent_monitor(&mut self, _tx: &mut Tx) {}
+    fn monitor_ready(&self) -> bool { true }
     fn monitor_state(&self) -> Option<&MonitorState> { None }
     fn monitor_state_mut(&mut self) -> Option<&mut MonitorState> { None }
     fn monitor_transcript(&self, id: &str) -> Option<&Transcript> { self.transcript(id) }

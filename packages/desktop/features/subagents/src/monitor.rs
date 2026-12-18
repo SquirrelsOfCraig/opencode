@@ -446,6 +446,14 @@ fn build_card_grid<H: SubagentsHost + 'static>(
     clock_ms: i64,
 ) -> El {
     let mut grid = col().key("monitor-grid").w_full().padding(16.0).gap(12.0);
+    if host
+        .monitor_state()
+        .is_some_and(|m| m.overlay.needs_layout_key(overlay::MONITOR_GRID_KEY))
+    {
+        grid = grid.on_layout_tx(|s: &mut H, rect, tx| {
+            overlay::note_element_layout(s, overlay::MONITOR_GRID_KEY, rect, tx);
+        });
+    }
     for (row_idx, chunk) in entries.chunks(cols).enumerate() {
         let mut r = row()
             .key(format!("monitor-row-{row_idx}"))
@@ -559,7 +567,7 @@ fn build_card<H: SubagentsHost + 'static>(
     let open_id = id.to_owned();
     let card_border = if entry.running { p.border } else { p.border_muted };
 
-    col()
+    let mut card = col()
         .key(format!("monitor-card-{id}"))
         .role("button")
         .label(format!("{title} ({badge_label})"))
@@ -581,7 +589,17 @@ fn build_card<H: SubagentsHost + 'static>(
         .on_press(move |s: &mut H, tx: &mut Tx| {
             tx.instant();
             s.open_monitored_subagent(&open_id, tx);
-        })
+        });
+    if host
+        .monitor_state()
+        .is_some_and(|m| m.overlay.needs_layout_key(id))
+    {
+        let layout_id = id.to_owned();
+        card = card.on_layout_tx(move |s: &mut H, rect, tx| {
+            overlay::note_element_layout(s, &layout_id, rect, tx);
+        });
+    }
+    card
 }
 
 fn build_card_body(p: &Pal, preview: Option<&StreamPreview>, running: bool) -> El {

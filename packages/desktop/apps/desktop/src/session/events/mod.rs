@@ -179,7 +179,13 @@ fn is_shutdown_interrupt(ty: &str, data: &Value) -> bool {
     ty == "session.execution.interrupted" && data["reason"] == "shutdown"
 }
 
-fn event_ms(data: &Value, fallback: i64) -> i64 { data["eventCreated"].as_i64().unwrap_or(fallback) }
+fn event_ms(data: &Value, fallback: i64) -> i64 {
+    let v = &data["eventCreated"];
+    v.as_i64()
+        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(fallback)
+}
 
 fn event_metadata<'a>(ty: &str, data: &'a Value) -> Option<&'a Value> {
     match ty {
@@ -623,16 +629,36 @@ impl App {
         if let Some(idx) = self.session_index(sid) {
             let cur = &rune::Tracked::untracked(&self.sessions)[idx];
             let needs_parent = cur.parent.is_none();
+            let needs_created = cur.created <= 0;
             let needs_max = max_ctx.is_some() && cur.max_context_tokens() != max_ctx;
             if needs_parent {
-                self.sessions[idx].parent = opencode_kit::model::intern_parent(parent);
+                let created = event_ms(data, now);
+                let row = &mut self.sessions[idx];
+                row.parent = opencode_kit::model::intern_parent(parent);
                 if needs_max {
-                    self.sessions[idx].set_max_context_tokens(max_ctx);
+                    row.set_max_context_tokens(max_ctx);
+                }
+                if needs_created {
+                    row.created = created;
+                    if row.updated <= 0 {
+                        row.updated = created;
+                    }
                 }
                 return true;
             }
-            if needs_max {
-                self.write_session_meta_at(idx, |s| s.set_max_context_tokens(max_ctx));
+            if needs_created || needs_max {
+                let created = event_ms(data, now);
+                self.write_session_meta_at(idx, |s| {
+                    if needs_max {
+                        s.set_max_context_tokens(max_ctx);
+                    }
+                    if needs_created {
+                        s.created = created;
+                        if s.updated <= 0 {
+                            s.updated = created;
+                        }
+                    }
+                });
                 return true;
             }
             return false;

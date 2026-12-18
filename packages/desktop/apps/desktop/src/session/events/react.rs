@@ -380,6 +380,12 @@ impl App {
             self.selected_landed(sid, selected);
         }
         changed |= done.info || (done.usage_only && self.shows_session_usage(sid));
+        if ty == "session.created"
+            && !sid.is_empty()
+            && let Some(parent) = data["parentID"].as_str().filter(|p| !p.is_empty() && *p != sid)
+        {
+            crate::subagents::note_monitor_created(self, sid, parent);
+        }
         if ty == "session.moved" {
             // Re-selecting a restored folder leaves both directory and project unchanged.
             if let Some(directory) = data["location"]["directory"].as_str() {
