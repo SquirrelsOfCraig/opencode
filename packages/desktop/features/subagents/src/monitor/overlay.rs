@@ -53,6 +53,8 @@ const MAX_SEEN_SPAWNS: usize = 256;
 const MAX_ACTIVE_FLIGHTS: usize = 32;
 /// Maximum baseline-scanned session IDs retained.
 const MAX_SCANNED_SESSIONS: usize = 128;
+/// Maximum session IDs held/pinned in the monitor grid while flights are active.
+const MAX_HELD_IDS: usize = 64;
 
 /// Explicit phase of the Subagent Monitor overlay animation state machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,12 +111,24 @@ pub struct OverlayState {
     spawn_baseline_done: bool,
     /// Bounded set of session IDs whose transcripts have already been baseline-scanned.
     scanned_sessions: FxHashSet<String>,
+    /// Bounded set of session IDs kept in the `Active` grid while any flight is animating, so
+    /// unrelated or finishing cards never vanish or collapse the grid mid-flight.
+    held_ids: FxHashSet<String>,
+    /// Locked grid slot order while flights are active so cards never re-sort mid-flight.
+    pinned_order: Vec<String>,
 }
 
 impl OverlayState {
-    /// True while `id` is the sender or recipient of an in-flight message animation.
+    /// True while `id` participates in an active flight or is held in the grid until all
+    /// active flights finish.
     pub fn involves(&self, id: &str) -> bool {
         self.flights.iter().any(|f| f.from_id == id || f.to_id == id)
+            || self.held_ids.contains(id)
+    }
+
+    /// Locked grid slot index for `id` while flights are active, or `None` when idle.
+    pub fn pin_rank(&self, id: &str) -> Option<usize> {
+        self.pinned_order.iter().position(|pinned| pinned == id)
     }
 }
 
@@ -142,11 +156,23 @@ struct ObservedSpawn {
     recent: bool,
 }
 
+/// Grid card metadata captured during [`scan`] to lock initial order when a flight launches.
+struct GridCard {
+    id: String,
+    is_main: bool,
+    active: bool,
+    recent_idle: bool,
+    sort_ms: i64,
+    active_sort_ms: i64,
+}
+
 /// Snapshot of visible cards and inter-agent edges extracted from the host on a poll tick.
 pub struct OverlaySnapshot {
     now_ms: i64,
     reduced_motion: bool,
+    filter: MonitorFilter,
     visible_ids: FxHashSet<String>,
+    grid_cards: Vec<GridCard>,
     wait_links: Vec<WaitLink>,
     sends: Vec<ObservedSend>,
     spawns: Vec<ObservedSpawn>,
@@ -167,35 +193,70 @@ pub fn scan(
     now_ms: i64,
     reduced_motion: bool,
 ) -> OverlaySnapshot {
-    let entries = collect_entries(host, filter);
-    let mut visible_ids: FxHashSet<String> = entries.iter().map(|e| e.info.id.to_string()).collect();
-    // In Active mode, also include sessions that just went idle within RECENT_SEND_WINDOW_MS so a
-    // final `send_message` right before stopping still triggers a flight and holds the card visible.
-    let scan_entries = if filter == MonitorFilter::Active {
-        let all = collect_entries(host, MonitorFilter::All);
-        let mut extra = Vec::new();
-        for e in all {
-            let id = e.info.id.as_str();
-            if visible_ids.contains(id) {
-                extra.push(e);
-                continue;
-            }
-            let ended_at = e.info.idle.get().unwrap_or(e.info.updated);
-            if ended_at > 0 && now_ms.saturating_sub(ended_at) <= RECENT_SEND_WINDOW_MS {
-                visible_ids.insert(id.to_owned());
-                extra.push(e);
+    let sessions = host.monitor_sessions();
+    let known_ids: FxHashSet<String> = sessions
+        .iter()
+        .filter(|s| s.archived().is_none())
+        .map(|s| s.id.to_string())
+        .collect();
+
+    let all_entries = collect_entries(host, MonitorFilter::All);
+    let mut visible_ids = FxHashSet::default();
+    let mut grid_cards = Vec::with_capacity(all_entries.len());
+    let mut scan_sessions = Vec::new();
+    let mut scan_ids = FxHashSet::default();
+
+    for e in &all_entries {
+        let active = e.is_main || e.running || e.held;
+        let show = filter == MonitorFilter::All || active;
+        if show {
+            visible_ids.insert(e.info.id.to_string());
+            if scan_ids.insert(e.info.id.as_str()) {
+                scan_sessions.push(e.info);
             }
         }
-        extra
-    } else {
-        entries
-    };
+        let ended_at = e
+            .info
+            .idle
+            .get()
+            .unwrap_or_else(|| e.info.updated.max(e.info.created));
+        let recent_idle = !e.running
+            && ended_at > 0
+            && now_ms.saturating_sub(ended_at) <= RECENT_SEND_WINDOW_MS;
+        grid_cards.push(GridCard {
+            id: e.info.id.to_string(),
+            is_main: e.is_main,
+            active,
+            recent_idle,
+            sort_ms: e.sort_ms,
+            active_sort_ms: e.started.max(e.info.updated).max(e.info.created),
+        });
+    }
+
+    // In Active mode, also scan sessions that just went idle within RECENT_SEND_WINDOW_MS so a
+    // final `send_message` or spawn right before stopping still triggers a flight and holds the
+    // card visible until the animation finishes.
+    if filter == MonitorFilter::Active {
+        for s in sessions {
+            if s.archived().is_some() || scan_ids.contains(s.id.as_str()) {
+                continue;
+            }
+            let ended_at = s
+                .idle
+                .get()
+                .unwrap_or_else(|| s.updated.max(s.created));
+            if ended_at > 0 && now_ms.saturating_sub(ended_at) <= RECENT_SEND_WINDOW_MS {
+                scan_ids.insert(s.id.as_str());
+                scan_sessions.push(s);
+            }
+        }
+    }
+
     let baseline_seed_spawns = if host
         .monitor_state()
         .is_none_or(|m| !m.overlay.spawn_baseline_done)
     {
-        let mut seeds: Vec<(i64, String)> = host
-            .monitor_sessions()
+        let mut seeds: Vec<(i64, String)> = sessions
             .iter()
             .filter(|s| s.parent.is_some() && s.archived().is_none())
             .filter(|s| s.created <= 0 || now_ms.saturating_sub(s.created) > RECENT_SEND_WINDOW_MS)
@@ -215,15 +276,15 @@ pub fn scan(
     let mut spawns: Vec<ObservedSpawn> = Vec::new();
     let mut scanned_now: Vec<String> = Vec::new();
 
-    for entry in &scan_entries {
-        let from_id = entry.info.id.as_str();
-        if let Some(parent_id) = entry.info.parent.as_deref()
+    for info in scan_sessions {
+        let from_id = info.id.as_str();
+        if let Some(parent_id) = info.parent.as_deref()
             && parent_id != from_id
-            && visible_ids.contains(parent_id)
-            && visible_ids.contains(from_id)
+            && known_ids.contains(parent_id)
+            && known_ids.contains(from_id)
         {
-            let recent = entry.info.created > 0
-                && now_ms.saturating_sub(entry.info.created) <= RECENT_SEND_WINDOW_MS;
+            let recent = info.created > 0
+                && now_ms.saturating_sub(info.created) <= RECENT_SEND_WINDOW_MS;
             spawns.push(ObservedSpawn {
                 child_id: from_id.to_owned(),
                 parent_id: parent_id.to_owned(),
@@ -254,7 +315,12 @@ pub fn scan(
                         .as_str()
                         .or_else(|| input["recipient"].as_str())
                         .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != from_id && visible_ids.contains(*s))
+                        .filter(|s| {
+                            !s.is_empty()
+                                && *s != from_id
+                                && visible_ids.contains(from_id)
+                                && visible_ids.contains(*s)
+                        })
                     else {
                         continue;
                     };
@@ -267,11 +333,14 @@ pub fn scan(
                         continue;
                     }
                     let input = tool.payload.input();
+                    // Match against all known non-archived sessions (not only `visible_ids`) so an
+                    // idle recipient immediately launches the flight and surfaces into `Active` on
+                    // the very first frame instead of popping in mid-flight when its SSE busy arrives.
                     let Some(to_id) = input["recipient"]
                         .as_str()
                         .or_else(|| input["sessionID"].as_str())
                         .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != from_id && visible_ids.contains(*s))
+                        .filter(|s| !s.is_empty() && *s != from_id && known_ids.contains(*s))
                     else {
                         continue;
                     };
@@ -299,7 +368,9 @@ pub fn scan(
     OverlaySnapshot {
         now_ms,
         reduced_motion,
+        filter,
         visible_ids,
+        grid_cards,
         wait_links,
         sends,
         spawns,
@@ -316,7 +387,14 @@ pub fn skip_step(state: &OverlayState, snap: &OverlaySnapshot) -> Option<Overlay
     let has_new_spawn = !state.spawn_baseline_done
         || snap.spawns.iter().any(|s| !state.seen_spawns.contains(&s.child_id));
     let has_new_scan = snap.scanned_now.iter().any(|id| !state.scanned_sessions.contains(id));
-    if has_new_send || has_new_spawn || has_new_scan || state.wait_links != snap.wait_links {
+    let needs_release = state.flights.is_empty()
+        && (!state.held_ids.is_empty() || !state.pinned_order.is_empty());
+    if has_new_send
+        || has_new_spawn
+        || has_new_scan
+        || needs_release
+        || state.wait_links != snap.wait_links
+    {
         return None;
     }
     match state.phase {
@@ -354,13 +432,13 @@ pub fn step(state: &mut OverlayState, event: OverlayEvent) -> OverlayEffects {
     let now_ms = snap.now_ms;
     let prev_phase = state.phase;
     let prev_flights_len = state.flights.len();
+    let prev_held_len = state.held_ids.len();
+    let prev_pinned_len = state.pinned_order.len();
 
-    // 1. Prune expired flights or flights whose endpoints are no longer visible.
-    let total_span = FLIGHT_DURATION_MS + ARRIVAL_PULSE_MS;
+    // 1. Prune only flights whose full flight + arrival-pulse span has elapsed. Never drop a
+    //    flight early just because an endpoint stopped running or left `visible_ids`.
     state.flights.retain(|f| {
-        now_ms.saturating_sub(f.started_ms) < total_span
-            && snap.visible_ids.contains(&f.from_id)
-            && snap.visible_ids.contains(&f.to_id)
+        now_ms < f.started_ms.saturating_add(f.duration_ms).saturating_add(ARRIVAL_PULSE_MS)
     });
 
     // 2. Record newly observed `send_message` calls and launch flights for live/recent or
@@ -391,7 +469,7 @@ pub fn step(state: &mut OverlayState, event: OverlayEvent) -> OverlayEffects {
     }
 
     // 2b. Seed baseline existing subagents (excluding brand-new `<2.5s` spawns) on first scan,
-    //     and launch green spawn flights for newly spawned subagents with visible parents.
+    //     and launch green spawn flights for newly spawned subagents with known parents.
     if !state.spawn_baseline_done {
         for id in snap.baseline_seed_spawns {
             record_seen(&mut state.seen_spawns, &mut state.seen_spawn_order, MAX_SEEN_SPAWNS, id);
@@ -431,24 +509,34 @@ pub fn step(state: &mut OverlayState, event: OverlayEvent) -> OverlayEffects {
         }
     }
 
-    // 3. Track baseline-scanned sessions (bounded).
+    // 3. Hold all participating and active-grid cards (plus their slot order) until every flight
+    //    is 100% complete, then release cleanly.
+    sync_held_and_order(state, snap.filter, &snap.grid_cards);
+
+    // 4. Track baseline-scanned sessions (bounded).
     for id in snap.scanned_now {
         state.scanned_sessions.insert(id);
     }
     if state.scanned_sessions.len() > MAX_SCANNED_SESSIONS {
-        state.scanned_sessions.retain(|id| snap.visible_ids.contains(id));
+        let flights = &state.flights;
+        let held_ids = &state.held_ids;
+        state.scanned_sessions.retain(|id| {
+            snap.visible_ids.contains(id)
+                || is_flight_endpoint(flights, id)
+                || held_ids.contains(id)
+        });
         if state.scanned_sessions.capacity() > MAX_SCANNED_SESSIONS * 2 {
             state.scanned_sessions.shrink_to(MAX_SCANNED_SESSIONS);
         }
     }
 
-    // 4. Update active wait links.
+    // 5. Update active wait links.
     let waits_changed = state.wait_links != snap.wait_links;
     if waits_changed {
         state.wait_links = snap.wait_links;
     }
 
-    // 5. Compute next explicit phase and wake cadence.
+    // 6. Compute next explicit phase and wake cadence.
     let (next_phase, wake_after_ms) = if !state.flights.is_empty() {
         let interval = if snap.reduced_motion { WAIT_FRAME_MS } else { FLIGHT_FRAME_MS };
         (OverlayPhase::Animating { frame_ms: now_ms }, Some(interval))
@@ -466,8 +554,89 @@ pub fn step(state: &mut OverlayState, event: OverlayEvent) -> OverlayEffects {
     let changed = launched
         || waits_changed
         || state.flights.len() != prev_flights_len
+        || state.held_ids.len() != prev_held_len
+        || state.pinned_order.len() != prev_pinned_len
         || state.phase != prev_phase;
     OverlayEffects { changed, wake_after_ms }
+}
+
+fn sync_held_and_order(state: &mut OverlayState, filter: MonitorFilter, grid_cards: &[GridCard]) {
+    if state.flights.is_empty() {
+        if !state.held_ids.is_empty() {
+            state.held_ids.clear();
+            if state.held_ids.capacity() > MAX_HELD_IDS {
+                state.held_ids.shrink_to(0);
+            }
+        }
+        if !state.pinned_order.is_empty() {
+            state.pinned_order.clear();
+            if state.pinned_order.capacity() > MAX_HELD_IDS {
+                state.pinned_order.shrink_to(0);
+            }
+        }
+        return;
+    }
+
+    for flight in &state.flights {
+        insert_held(&mut state.held_ids, &flight.from_id);
+        insert_held(&mut state.held_ids, &flight.to_id);
+    }
+    for card in grid_cards {
+        if card.active {
+            insert_held(&mut state.held_ids, &card.id);
+        }
+    }
+
+    if state.pinned_order.is_empty() {
+        let mut initial: Vec<&GridCard> = grid_cards
+            .iter()
+            .filter(|c| {
+                filter == MonitorFilter::All
+                    || c.active
+                    || (c.recent_idle && is_flight_endpoint(&state.flights, &c.id))
+            })
+            .collect();
+        initial.sort_unstable_by(|a, b| {
+            let a_active = a.active || (a.recent_idle && is_flight_endpoint(&state.flights, &a.id));
+            let b_active = b.active || (b.recent_idle && is_flight_endpoint(&state.flights, &b.id));
+            let a_ms = if a_active { a.active_sort_ms } else { a.sort_ms };
+            let b_ms = if b_active { b.active_sort_ms } else { b.sort_ms };
+            b.is_main
+                .cmp(&a.is_main)
+                .then_with(|| b_active.cmp(&a_active))
+                .then_with(|| b_ms.cmp(&a_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for card in initial {
+            push_pinned(&mut state.pinned_order, &card.id);
+        }
+    }
+
+    for flight in &state.flights {
+        push_pinned(&mut state.pinned_order, &flight.from_id);
+        push_pinned(&mut state.pinned_order, &flight.to_id);
+    }
+    for card in grid_cards {
+        if card.active {
+            push_pinned(&mut state.pinned_order, &card.id);
+        }
+    }
+}
+
+fn insert_held(held: &mut FxHashSet<String>, id: &str) {
+    if held.len() < MAX_HELD_IDS && !held.contains(id) {
+        held.insert(id.to_owned());
+    }
+}
+
+fn push_pinned(pinned: &mut Vec<String>, id: &str) {
+    if pinned.len() < MAX_HELD_IDS && !pinned.iter().any(|existing| existing == id) {
+        pinned.push(id.to_owned());
+    }
+}
+
+fn is_flight_endpoint(flights: &[MessageFlight], id: &str) -> bool {
+    flights.iter().any(|f| f.from_id == id || f.to_id == id)
 }
 
 fn record_seen(

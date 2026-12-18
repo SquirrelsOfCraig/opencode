@@ -57,6 +57,8 @@ pub(super) struct Entry<'a> {
     pub(super) info: &'a SessionInfo,
     is_main: bool,
     running: bool,
+    held: bool,
+    pin_rank: Option<usize>,
     started: i64,
     sort_ms: i64,
 }
@@ -113,66 +115,108 @@ fn is_active(host: &dyn SubagentsHost, id: &str) -> bool {
     host.running_sessions().contains(id) || is_waiting(host, id)
 }
 
-fn held_for_flight(host: &dyn SubagentsHost, id: &str) -> bool {
-    host.monitor_state().is_some_and(|m| m.overlay.involves(id))
-}
-
 pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFilter) -> Vec<Entry<'a>> {
     let all = host.monitor_sessions();
+    let overlay = host.monitor_state().map(|m| &m.overlay);
     let mut entries: Vec<Entry<'a>> = all
         .iter()
         .filter(|s| s.parent.is_some() && s.archived().is_none())
         .filter_map(|info| {
             let running = is_running(host, &info.id) || is_waiting(host, &info.id);
-            let held = held_for_flight(host, &info.id);
+            let held = overlay.is_some_and(|o| o.involves(&info.id));
             if filter == MonitorFilter::Active && !running && !held {
                 return None;
             }
+            let pin_rank = overlay.and_then(|o| o.pin_rank(&info.id));
             let started = host.run_started(&info.id, None);
-            let sort_ms = if running {
+            let sort_ms = if running || held {
                 started.max(info.updated).max(info.created)
             } else {
                 info.updated.max(info.created)
             };
-            Some(Entry { info, is_main: false, running, started, sort_ms })
+            Some(Entry { info, is_main: false, running, held, pin_rank, started, sort_ms })
         })
         .collect();
 
     // Include the primary main (root) chat: any root that is running, owns a running subagent,
-    // or is part of an in-flight message animation, or else the single most recently active root.
+    // or is held for an in-flight animation, or else the single most recently active root.
     let mut added_main = false;
     for info in all.iter().filter(|s| s.parent.is_none() && s.archived().is_none()) {
         let self_running = is_active(host, &info.id);
         let subtree_active = crate::subtree_running(host, &info.id);
-        let held = held_for_flight(host, &info.id);
+        let held = overlay.is_some_and(|o| o.involves(&info.id));
         if self_running || subtree_active || held {
+            let pin_rank = overlay.and_then(|o| o.pin_rank(&info.id));
             let started = host.run_started(&info.id, None);
             let sort_ms = started.max(info.updated).max(info.created);
-            entries.push(Entry { info, is_main: true, running: self_running, started, sort_ms });
+            entries.push(Entry {
+                info,
+                is_main: true,
+                running: self_running,
+                held,
+                pin_rank,
+                started,
+                sort_ms,
+            });
             added_main = true;
         }
     }
-    if !added_main {
-        if let Some(info) = all
+    if !added_main
+        && let Some(info) = all
             .iter()
             .filter(|s| s.parent.is_none() && s.archived().is_none())
             .max_by_key(|s| s.updated.max(s.created))
-        {
-            let started = host.run_started(&info.id, None);
-            let sort_ms = info.updated.max(info.created);
-            entries.push(Entry { info, is_main: true, running: false, started, sort_ms });
-        }
+    {
+        let held = overlay.is_some_and(|o| o.involves(&info.id));
+        let pin_rank = overlay.and_then(|o| o.pin_rank(&info.id));
+        let started = host.run_started(&info.id, None);
+        let sort_ms = if held {
+            started.max(info.updated).max(info.created)
+        } else {
+            info.updated.max(info.created)
+        };
+        entries.push(Entry {
+            info,
+            is_main: true,
+            running: false,
+            held,
+            pin_rank,
+            started,
+            sort_ms,
+        });
     }
 
-    // Main chat(s) pinned first, then running subagents, then newest activity; tie-break on ID.
+    // Main chat(s) pinned first; while flights are active, preserve locked slot order so finishing
+    // or newly updated cards stay put mid-flight; otherwise sort running/held cards before
+    // completed ones, newest activity first, tie-break on ID.
     entries.sort_unstable_by(|a, b| {
         b.is_main
             .cmp(&a.is_main)
-            .then_with(|| b.running.cmp(&a.running))
-            .then_with(|| b.sort_ms.cmp(&a.sort_ms))
-            .then_with(|| a.info.id.as_str().cmp(b.info.id.as_str()))
+            .then_with(|| match (a.pin_rank, b.pin_rank) {
+                (Some(pa), Some(pb)) => pa.cmp(&pb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => (b.running || b.held)
+                    .cmp(&(a.running || a.held))
+                    .then_with(|| b.sort_ms.cmp(&a.sort_ms))
+                    .then_with(|| a.info.id.as_str().cmp(b.info.id.as_str())),
+            })
     });
-    entries.truncate(MAX_CARDS);
+    // Never drop `held` or `is_main` cards when enforcing MAX_CARDS.
+    if entries.len() > MAX_CARDS {
+        let must_keep = entries.iter().filter(|e| e.is_main || e.held).count();
+        let mut extra_budget = MAX_CARDS.saturating_sub(must_keep);
+        entries.retain(|e| {
+            if e.is_main || e.held {
+                return true;
+            }
+            if extra_budget > 0 {
+                extra_budget -= 1;
+                return true;
+            }
+            false
+        });
+    }
     entries
 }
 
@@ -186,7 +230,7 @@ pub fn view<H: SubagentsHost + 'static>(host: &H, p: &Pal, width: f32) -> El {
         MonitorFilter::All => all_entries,
         MonitorFilter::Active => all_entries
             .into_iter()
-            .filter(|e| e.is_main || e.running || held_for_flight(host, &e.info.id))
+            .filter(|e| e.is_main || e.running || e.held)
             .collect(),
     };
 
