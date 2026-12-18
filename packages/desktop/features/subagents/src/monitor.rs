@@ -237,9 +237,10 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
         }
     }
 
-    // Main chat(s) pinned first; while flights are active, preserve locked slot order so finishing
-    // or newly updated cards stay put mid-flight; otherwise sort running/held cards before
-    // completed ones, newest activity first, tie-break on ID.
+    // Main chat(s) pinned first; while flights are active, preserve locked slot order so cards
+    // stay put mid-flight; otherwise sort running/held cards oldest-created first (so parents stay
+    // before newly spawned children and cards never jump as `updated` ticks), and completed cards
+    // newest-activity first.
     entries.sort_unstable_by(|a, b| {
         b.is_main
             .cmp(&a.is_main)
@@ -247,10 +248,20 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
                 (Some(pa), Some(pb)) => pa.cmp(&pb),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => (b.running || b.held)
-                    .cmp(&(a.running || a.held))
-                    .then_with(|| b.sort_ms.cmp(&a.sort_ms))
-                    .then_with(|| a.info.id.as_str().cmp(b.info.id.as_str())),
+                (None, None) => {
+                    let a_active = a.running || a.held;
+                    let b_active = b.running || b.held;
+                    b_active
+                        .cmp(&a_active)
+                        .then_with(|| {
+                            if a_active {
+                                a.info.created.cmp(&b.info.created)
+                            } else {
+                                b.sort_ms.cmp(&a.sort_ms)
+                            }
+                        })
+                        .then_with(|| a.info.id.as_str().cmp(b.info.id.as_str()))
+                }
             })
     });
     // Never drop `held` or `is_main` cards when enforcing MAX_CARDS.

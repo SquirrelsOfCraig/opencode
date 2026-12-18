@@ -297,8 +297,8 @@ struct GridCard {
     is_main: bool,
     active: bool,
     recent_idle: bool,
+    created: i64,
     sort_ms: i64,
-    active_sort_ms: i64,
 }
 
 /// Snapshot of visible cards and inter-agent edges extracted from the host on a poll tick.
@@ -367,8 +367,8 @@ pub fn scan(
             is_main: e.is_main,
             active,
             recent_idle,
+            created: e.info.created,
             sort_ms: e.sort_ms,
-            active_sort_ms: e.started.max(e.info.updated).max(e.info.created),
         });
     }
 
@@ -916,12 +916,16 @@ fn sync_held_and_order(state: &mut OverlayState, filter: MonitorFilter, grid_car
         initial.sort_unstable_by(|a, b| {
             let a_active = a.active || (a.recent_idle && is_flight_endpoint(&state.flights, &a.id));
             let b_active = b.active || (b.recent_idle && is_flight_endpoint(&state.flights, &b.id));
-            let a_ms = if a_active { a.active_sort_ms } else { a.sort_ms };
-            let b_ms = if b_active { b.active_sort_ms } else { b.sort_ms };
             b.is_main
                 .cmp(&a.is_main)
                 .then_with(|| b_active.cmp(&a_active))
-                .then_with(|| b_ms.cmp(&a_ms))
+                .then_with(|| {
+                    if a_active {
+                        a.created.cmp(&b.created)
+                    } else {
+                        b.sort_ms.cmp(&a.sort_ms)
+                    }
+                })
                 .then_with(|| a.id.cmp(&b.id))
         });
         for card in initial {
