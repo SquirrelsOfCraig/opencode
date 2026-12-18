@@ -247,12 +247,13 @@ pub(super) fn header_with_context(
     // so active-family `session.usage.updated` ticks rebuild only this header's `session-header-context`.
     let ctx_snap = precomputed_ctx.or_else(|| info.map(|i| plugins::context_snapshot(s, &i.id, t)));
     let launch = info.is_some_and(|i| launching(s, i));
+    let can_monitor = crate::subagents::SubagentsHost::can_open_subagent_monitor(s);
     let inputs = (
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
         rune::text::font_epoch(),
         (c.sidebar_header(), c.lights_end.to_bits(), s.narrow()),
-        (session_view::style::touch_controls(), session_view::style::settled_software(), launch),
+        (session_view::style::touch_controls(), session_view::style::settled_software(), launch, can_monitor),
         opencode_kit::model::project_sandboxes_version(),
         s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
         crate::servers::runtime::active_server_semantic_stamp(s),
@@ -305,12 +306,13 @@ fn header_in_with_toggle(
     let inset_end = if s.tab_layout().has_sidebar() { 10.0 } else { 12.0 };
     let status_el = crate::session_state::status(s, p);
     let find_el = crate::find::bar(s, p);
+    let monitor_el = subagent_monitor_button(s, p, scope, info.map(|i| i.id.as_str()));
     let dir = info.map(|i| s.queue.starts.directory(&i.id).unwrap_or(&i.directory));
     let project = info.and_then(|i| s.project_for_session_in(i, dir.unwrap_or(&i.directory)));
     let proj = dir.filter(|d| !opencode_kit::path::is_scratch(d)).map(|d| super::project_or_dir(project, d));
     let trail = info.map(|i| ancestors(s, i)).unwrap_or_default();
     let worktree = info.filter(|i| i.parent.is_none()).and(dir).and_then(|d| super::location::worktree_name(s, project, d));
-    let actions_ctx = header_actions_ctx(s, reserve_side, inset_end, status_el.is_some(), find_el.is_some());
+    let actions_ctx = header_actions_ctx(s, reserve_side, inset_end, status_el.is_some(), find_el.is_some(), monitor_el.is_some());
     let fit = fit(s, info, proj.as_deref().unwrap_or_default(), worktree.as_deref(), actions_ctx, scope);
     let compact = fit.compact();
 
@@ -390,6 +392,7 @@ fn header_in_with_toggle(
         .children(status_el)
         .children(find_el.map(|bar| bar.shrink().min_w(0.0)))
         .children(slots)
+        .children(monitor_el)
         // Pulled back over its gap, so with the side region open it takes no room at all: the
         // actions end 12 from the header's end, as Desktop's do.
         .children(s.fixture_run.stage.is_none().then(|| {
@@ -475,7 +478,48 @@ fn quantized_width(key: &str) -> f32 {
         .map_or(0.0, |w| w as f32)
 }
 
-fn header_actions_ctx(s: &App, reserve_side: bool, inset_end: f32, has_status: bool, has_find: bool) -> u64 {
+/// Always-available header icon button that opens (or focuses) the Subagent Monitor window
+/// for `target`'s root session (or all sessions when `target` is `None`, such as on a draft).
+pub(super) fn subagent_monitor_button(
+    s: &App,
+    p: &Pal,
+    scope: &str,
+    target: Option<&str>,
+) -> Option<El> {
+    use crate::subagents::SubagentsHost;
+    if !s.can_open_subagent_monitor() {
+        return None;
+    }
+    let session_id = target.filter(|id| !id.is_empty()).map(str::to_owned);
+    Some(
+        row()
+            .key(scoped(scope, "subagent-monitor-trigger"))
+            .role("button")
+            .label("Open Subagent Monitor")
+            .help("Open Subagent Monitor")
+            .size(28.0, 28.0)
+            .center()
+            .radius(6.0)
+            .focus_default(p)
+            .hover(p.hover)
+            .press(p.pressed)
+            .hover_motion(INSTANT, INSTANT)
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                tx.instant();
+                s.open_subagent_monitor(session_id.as_deref(), tx);
+            })
+            .child(icon(&ic::OUTLINE_EYE, 16.0).color(p.icon_muted)),
+    )
+}
+
+fn header_actions_ctx(
+    s: &App,
+    reserve_side: bool,
+    inset_end: f32,
+    has_status: bool,
+    has_find: bool,
+    has_monitor: bool,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let c = super::chrome::chrome();
     let mut h = rustc_hash::FxHasher::default();
@@ -487,9 +531,7 @@ fn header_actions_ctx(s: &App, reserve_side: bool, inset_end: f32, has_status: b
         c.lights_end.to_bits(),
         s.narrow(),
         inset_end.to_bits(),
-        reserve_side,
-        has_status,
-        has_find,
+        (reserve_side, has_status, has_find, has_monitor),
         plugins::version(s),
         crate::plugin_host::header_surfaces_version(s),
     )

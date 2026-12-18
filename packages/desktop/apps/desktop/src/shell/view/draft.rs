@@ -188,8 +188,22 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
     let root = col().key("draft").paint_order(-1).transition(rune::Transition::none()).grow(1.0).w_full();
     #[cfg(not(target_arch = "wasm32"))]
     let root = root.children(crate::egg::view::under(s).into_iter().flatten());
+    let inset_end = if s.tab_layout().has_sidebar() { 10.0 } else { 12.0 };
+    let monitor_el = super::header::subagent_monitor_button(s, p, "", None);
     let root = root
-        .child(row().key("header").h(48.0).pl(14.0).center_y().window_drag().child(collapsed_slot(s)))
+        .child(
+            row()
+                .key("header")
+                .w_full()
+                .h(48.0)
+                .pl(14.0)
+                .pr(inset_end)
+                .center_y()
+                .window_drag()
+                .child(collapsed_slot(s))
+                .child(el().grow(1.0))
+                .children(monitor_el),
+        )
         .child(above)
         .child(col().key("draft-column").w_full().px(24.0).center().child(content))
         .child(el().key("below").grow(0.7))
