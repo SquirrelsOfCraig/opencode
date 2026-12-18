@@ -143,7 +143,12 @@ mod native {
                     if cancel_wake && let Some(tx) = tx {
                         tx.cancel_wake(PLACEMENT_SAVE_WAKE_KEY);
                     }
-                    store::save_frame(&win.id, self.persistable_frame(frame));
+                    let frame_id = if win.is_subagent_monitor() {
+                        super::super::SUBAGENT_MONITOR_WINDOW_ID
+                    } else {
+                        &win.id
+                    };
+                    store::save_frame(frame_id, self.persistable_frame(frame));
                 }
             }
         }
@@ -262,11 +267,17 @@ mod native {
             let save_state = rune::Tracked::untracked(&self.window).placement_save.get();
             let latest = save_state.latest().map(|f| self.persistable_frame(f));
             let pending = save_state.pending().map(|f| self.persistable_frame(f));
-            if rune::Tracked::untracked(&self.window).is_settings() {
+            if rune::Tracked::untracked(&self.window).is_auxiliary() {
+                let is_monitor = rune::Tracked::untracked(&self.window).is_subagent_monitor();
                 life(&id, life::LifeEvent::Closing { keep: true });
                 life(&id, life::LifeEvent::Closed);
                 if let Some(frame) = frame.or(latest) {
-                    store::save_frame(&id, frame);
+                    let frame_id = if is_monitor {
+                        super::super::SUBAGENT_MONITOR_WINDOW_ID
+                    } else {
+                        &id
+                    };
+                    store::save_frame(frame_id, frame);
                 }
                 self.run_placement_save(PlacementSaveEvent::Close, None);
                 return;
@@ -334,14 +345,14 @@ mod native {
             // preview's rows and cancel placement persistence (while leaving `OPEN` intact so
             // `quit_saved` still completes the quit flush) so next-launch orphan recovery never
             // archives a ghost window.
-            if !rune::Tracked::untracked(&self.window).is_settings()
+            if !rune::Tracked::untracked(&self.window).is_auxiliary()
                 && is_torn(&id, rune::Tracked::untracked(&self.window).life)
             {
                 store::forget(&id);
                 self.run_placement_save(PlacementSaveEvent::Close, None);
                 return;
             }
-            if !rune::Tracked::untracked(&self.window).is_settings() {
+            if !rune::Tracked::untracked(&self.window).is_auxiliary() {
                 let mut ids = saved_ids();
                 super::super::reopen::include_pending_for_quit(&mut ids);
                 store::save_ids(&ids);
@@ -353,7 +364,12 @@ mod native {
                 .map(|f| self.persistable_frame(f));
             if let Some(frame) = self.window_frame().or(pending) {
                 self.run_placement_save(PlacementSaveEvent::RecordSaved(frame), None);
-                store::save_frame(&id, frame);
+                let frame_id = if rune::Tracked::untracked(&self.window).is_subagent_monitor() {
+                    super::super::SUBAGENT_MONITOR_WINDOW_ID
+                } else {
+                    &id
+                };
+                store::save_frame(frame_id, frame);
             }
         }
 
@@ -364,7 +380,7 @@ mod native {
                 return;
             }
             let win = rune::Tracked::untracked(&self.window);
-            if win.is_settings() || is_torn(&win.id, win.life) {
+            if win.is_auxiliary() || is_torn(&win.id, win.life) {
                 return;
             }
             let mut ids = saved_ids();

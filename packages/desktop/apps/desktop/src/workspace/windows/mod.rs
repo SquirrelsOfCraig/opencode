@@ -39,7 +39,7 @@ mod tray;
 pub(crate) mod tear_stories;
 
 pub use monitor::{open_session_in_main, open_subagent_monitor_window};
-pub(crate) use monitor::any_subagent_monitor_open;
+pub(crate) use monitor::any_subagent_monitor_for;
 #[cfg(not(target_arch = "wasm32"))]
 pub use monitor::SUBAGENT_MONITOR_WINDOW_ID;
 pub use open::{new_window, open_settings_window};
@@ -86,6 +86,9 @@ pub struct Window {
     /// Initial `(page, server)` handed to a freshly opened Settings window.
     #[cfg(not(target_arch = "wasm32"))]
     pub settings_target: Option<(crate::settings::pages::Page, opencode_kit::servers::ServerKey)>,
+    /// Initial `(root_session, server)` handed to a freshly opened Subagent Monitor window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub monitor_target: Option<(Option<String>, opencode_kit::servers::ServerKey)>,
     /// The one window of a profile that never saved a window list: Desktop's tabs come into it
     /// (`crate::seed`).
     pub fresh: bool,
@@ -135,10 +138,20 @@ impl Window {
         Window { id: SETTINGS_WINDOW_ID.to_owned(), kind: Kind::Settings, settings_target: Some((page, server)), life: life::Life::Settings, ..Window::default() }
     }
 
-    /// The dedicated popped-out Subagent Monitor window.
+    /// A dedicated popped-out Subagent Monitor window with a unique window id.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn subagent_monitor() -> Window {
-        Window { id: SUBAGENT_MONITOR_WINDOW_ID.to_owned(), kind: Kind::SubagentMonitor, life: life::Life::SubagentMonitor, ..Window::default() }
+    pub fn subagent_monitor(
+        id: String,
+        root_session: Option<String>,
+        server: opencode_kit::servers::ServerKey,
+    ) -> Window {
+        Window {
+            id,
+            kind: Kind::SubagentMonitor,
+            monitor_target: Some((root_session, server)),
+            life: life::Life::SubagentMonitor,
+            ..Window::default()
+        }
     }
     /// Whether this window is the dedicated popped-out Settings window.
     pub fn is_settings(&self) -> bool { self.kind == Kind::Settings }
@@ -212,6 +225,8 @@ struct Open {
     /// Every server referenced by this window's tabs (including drafts), active route, Home/Settings
     /// foreground server, or checked-out server so sibling windows never truncate a shared server.
     servers: Vec<opencode_kit::servers::ServerKey>,
+    /// Scope `(root_session, server)` when `life.is_subagent_monitor()`.
+    monitor: Option<(Option<String>, opencode_kit::servers::ServerKey)>,
     /// Weak handles to every `Pages` prefetch cache in this window (active and parked servers)
     /// so another window's `App::rest` never prunes user-message metadata for pages cached here.
     pages: Vec<crate::session_pages::CacheRef>,
@@ -433,8 +448,15 @@ fn step_pre_reg_id(id: &str, event: PreRegEvent) -> PreRegEffect {
 
 /// Window `id` is on screen: other windows can reach it from now on.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn register(id: &str, handle: WindowHandle, app: AppHandle<App>, mut life: life::Life) {
+pub fn register(
+    id: &str,
+    handle: WindowHandle,
+    app: AppHandle<App>,
+    mut life: life::Life,
+    monitor: Option<(Option<String>, opencode_kit::servers::ServerKey)>,
+) {
     clear_opening(id);
+    monitor::clear_pending(id);
     let pre = step_pre_reg_id(id, PreRegEvent::Registered { life });
     let promoted = pre == PreRegEffect::PromoteOnRegister;
     if promoted {
@@ -459,6 +481,7 @@ pub fn register(id: &str, handle: WindowHandle, app: AppHandle<App>, mut life: l
             shown_stamp: 0,
             shown: Vec::new(),
             servers: Vec::new(),
+            monitor,
             pages: Vec::new(),
         });
     });

@@ -46,6 +46,13 @@ pub(super) fn seed_window_kept(
             kept_ids.insert(id.clone());
         }
     }
+    if Tracked::untracked(&s.window).is_subagent_monitor()
+        && let Some(mon) = s.kernel.slots.try_untracked(&crate::subagents::MONITOR_STATE)
+    {
+        for id in mon.root_session.iter().chain(mon.hydrated.iter()) {
+            kept_ids.insert(id.clone());
+        }
+    }
     kept_ids.extend(windows::other_windows_all_shown(win_id));
 }
 
@@ -108,6 +115,9 @@ pub(super) fn collect_server_ancestor_holds(
     for id in other_shown {
         chain(id);
     }
+    for id in crate::subagents::monitor_kept_ids(&s.window, &s.kernel.slots, active_server) {
+        chain(id);
+    }
     for id in Tracked::untracked(&s.running) {
         chain(id);
     }
@@ -147,6 +157,7 @@ fn window_keeps_on_server(s: &App, server: &ServerKey, sid: &str) -> bool {
             o.id == sid || matches!(&o.from, Route::Session { server: srv, id } if same(srv) && id == sid)
         })
         || Tracked::untracked(&s.queue.starts).has(sid)
+        || crate::subagents::monitor_kept_ids(&s.window, &s.kernel.slots, server).any(|id| id == sid)
 }
 
 fn has_active_inbox_work(s: &App, server: &ServerKey, sid: &str) -> bool {

@@ -77,7 +77,7 @@ pub fn sync_shown(s: &App) {
         if s.window.is_subagent_monitor()
             && let Some(mon) = s.kernel.slots.try_untracked(&crate::subagents::MONITOR_STATE)
         {
-            for id in &mon.hydrated {
+            for id in mon.root_session.iter().chain(mon.hydrated.iter()) {
                 if !w.shown.iter().any(|(srv, sid)| srv == checked_out && sid == id) {
                     w.shown.push((checked_out.clone(), id.clone()));
                 }

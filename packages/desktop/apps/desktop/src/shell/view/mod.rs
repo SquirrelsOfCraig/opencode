@@ -54,6 +54,7 @@ use regions::{
     settings_region, shell_region_stamp, sidebar_region,
 };
 pub(crate) use settings_window::window_title as settings_window_title;
+pub(crate) use subagent_monitor_window::monitor_window_os_title;
 pub(crate) use tab_strip::tab_strip;
 pub(super) use window_slots::resolve_window_slots;
 pub use composer::*;

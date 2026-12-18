@@ -36,6 +36,7 @@ impl<'a> ServerKeep<'a> {
         other_shown: &'a [String], starts: &'a crate::new_session::Starts,
         sessions_tracked: &'a Tracked<Vec<SessionInfo>>, catalog: Option<&'a crate::session_catalog::Catalog>,
         lineage: (u64, u64),
+        monitor_shown: impl IntoIterator<Item = &'a str>,
     ) -> Self {
         let same = |k: &ServerKey| crate::servers::runtime::same_peer_key(k, srv);
         let route_id = match route { Route::Session { server, id } if same(server) => Some(id.as_str()), _ => None };
@@ -44,6 +45,7 @@ impl<'a> ServerKeep<'a> {
             .chain(route_id).chain(open_id)
             .chain(running.iter().map(String::as_str))
             .chain(other_shown.iter().map(String::as_str))
+            .chain(monitor_shown)
             .collect();
         Self { shown, starts, sessions_tracked, sessions: Tracked::untracked(sessions_tracked), catalog, lineage, parents: OnceCell::new() }
     }
@@ -129,6 +131,7 @@ pub(super) fn collect_all_kept(s: &mut App, keys: &[ServerKey], need_dirs: bool)
                 Tracked::untracked(&s.queue.starts), &s.sessions,
                 s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
                 crate::session_cost::sessions_lineage_version(s),
+                crate::subagents::monitor_kept_ids(&s.window, &s.kernel.slots, &srv),
             );
             keep.extend_all(&mut kept_ids, need_dirs.then_some(&mut keep_dirs));
         });

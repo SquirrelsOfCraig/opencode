@@ -331,9 +331,10 @@ pub fn scan(
 ) -> OverlaySnapshot {
     let monitor_ready = host.monitor_ready();
     let sessions = host.monitor_sessions();
+    let root = super::root_scope(host);
     let known_ids: FxHashSet<String> = sessions
         .iter()
-        .filter(|s| s.archived().is_none())
+        .filter(|s| s.archived().is_none() && super::in_scope(host, root, &s.id))
         .map(|s| s.id.to_string())
         .collect();
 
@@ -376,7 +377,10 @@ pub fn scan(
     // before stopping (even with clock skew) still triggers cleanly and holds the card visible.
     if filter == MonitorFilter::Active {
         for s in sessions {
-            if s.archived().is_some() || scan_ids.contains(s.id.as_str()) {
+            if s.archived().is_some()
+                || !known_ids.contains(s.id.as_str())
+                || scan_ids.contains(s.id.as_str())
+            {
                 continue;
             }
             let ended_at = s
@@ -406,6 +410,9 @@ pub fn scan(
             continue;
         }
         let child_id = info.id.as_str();
+        if !known_ids.contains(child_id) {
+            continue;
+        }
         let Some(parent_id) = info.parent.as_deref() else {
             continue;
         };

@@ -409,6 +409,7 @@ fn refresh_complete_holds(
                 &s.sessions,
                 s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
                 crate::session_cost::sessions_lineage_version(s),
+                crate::subagents::monitor_kept_ids(&s.window, &s.kernel.slots, &srv),
             );
             keep.extend_all(&mut acc.kept_ids, need_review_dirs.then_some(&mut acc.keep_dirs));
             for sid in Tracked::untracked(&s.transcripts).keys() {
@@ -592,6 +593,7 @@ pub(super) fn sweep_current_server(
             Tracked::untracked(&s.running), &other_shown, Tracked::untracked(&s.queue.starts),
             &s.sessions, s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
             crate::session_cost::sessions_lineage_version(s),
+            crate::subagents::monitor_kept_ids(&s.window, &s.kernel.slots, &active_server),
         );
         let gone: Vec<String> = if other_unreported {
             Vec::new()

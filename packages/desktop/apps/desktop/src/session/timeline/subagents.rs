@@ -29,6 +29,10 @@ pub(crate) static SUBAGENT_FAILURES: Slot<SubagentFailures> = Slot::new();
 pub(crate) static SUBAGENT_CONTEXT: Slot<SubagentContext> = Slot::new();
 /// Per-window state for the dedicated Subagent Monitor window.
 pub(crate) static MONITOR_STATE: Slot<MonitorState> = Slot::new();
+/// Server key scoped to a dedicated Subagent Monitor window (`None` = follow Home server).
+pub(crate) static MONITOR_SERVER: Slot<Option<ServerKey>> = Slot::new();
+/// Last OS title applied to a dedicated Subagent Monitor window (avoids redundant `tx.set_title`).
+static MONITOR_TITLE: Slot<String> = Slot::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PollStamp {
@@ -444,8 +448,12 @@ impl SubagentsHost for App {
         }
     }
 
-    fn open_subagent_monitor(&mut self, _tx: &mut Tx) {
-        let _ = crate::windows::open_subagent_monitor_window(self);
+    fn open_subagent_monitor(&mut self, session_id: Option<&str>, _tx: &mut Tx) {
+        let root = session_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.active_session_id())
+            .map(|sid| self.root_of(sid).to_owned());
+        let _ = crate::windows::open_subagent_monitor_window(self, root);
     }
 
     fn monitor_ready(&self) -> bool {
@@ -476,17 +484,69 @@ impl SubagentsHost for App {
     }
 
     fn open_monitored_subagent(&mut self, id: &str, tx: &mut Tx) {
-        if !crate::windows::open_session_in_main(id.to_owned()) {
+        let server = self
+            .kernel
+            .slots
+            .try_untracked(&MONITOR_SERVER)
+            .and_then(|srv| srv.clone());
+        if !crate::windows::open_session_in_main(id.to_owned(), server) {
             self.open(id, tx);
         }
     }
 }
 
+/// Initializes a freshly opened dedicated Subagent Monitor window's root session and server.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_subagent_monitor_target(
+    s: &mut App,
+    root_session: Option<String>,
+    server: ServerKey,
+) {
+    s.kernel.slots.get_mut(&MONITOR_STATE).root_session = root_session;
+    *s.kernel.slots.get_mut(&MONITOR_SERVER) = Some(server);
+}
+
+/// Records the OS window title applied during `on_ready` for a Subagent Monitor window.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_monitor_os_title(s: &mut App, title: &str) {
+    *s.kernel.slots.get_mut(&MONITOR_TITLE) = title.to_owned();
+}
+
+/// Sessions held open by this window when it is a dedicated Subagent Monitor (`root_session` +
+/// hydrated subagents) on `server`.
+pub(crate) fn monitor_kept_ids<'a>(
+    window: &'a rune::Tracked<crate::windows::Window>,
+    slots: &'a opencode_kernel::StateSlots,
+    server: &ServerKey,
+) -> impl Iterator<Item = &'a str> {
+    let is_monitor = rune::Tracked::untracked(window).is_subagent_monitor();
+    let same_srv = is_monitor
+        && slots
+            .try_untracked(&MONITOR_SERVER)
+            .and_then(|srv| srv.as_ref())
+            .is_none_or(|srv| crate::servers::runtime::same_peer_key(srv, server));
+    let mon = same_srv
+        .then(|| slots.try_untracked(&MONITOR_STATE))
+        .flatten();
+    mon.into_iter().flat_map(|m| {
+        m.root_session
+            .as_deref()
+            .into_iter()
+            .chain(m.hydrated.iter().map(String::as_str))
+    })
+}
+
 /// Whether `poll_pages` should adopt `id`'s newest page into shared `App::transcripts` because a
-/// Subagent Monitor window is open and `id` is a non-archived session.
+/// Subagent Monitor window is open for `id` (or its root session) and `id` is non-archived.
 pub(crate) fn monitor_wants_transcript(s: &App, id: &str) -> bool {
-    crate::windows::any_subagent_monitor_open(s)
-        && s.session_untracked(id).is_some_and(|info| info.archived().is_none())
+    if !s.session_untracked(id).is_some_and(|info| info.archived().is_none()) {
+        return false;
+    }
+    let server = crate::servers::runtime::active(s);
+    crate::windows::any_subagent_monitor_for(s, server, |root| match root {
+        Some(root_id) => s.ancestors(id).any(|a| a == root_id),
+        None => true,
+    })
 }
 
 /// Records a live `session.created` child hint on the Subagent Monitor window.
@@ -506,6 +566,11 @@ pub(crate) fn note_monitor_created(s: &mut App, child_id: &str, parent_id: &str)
 fn poll_monitor(s: &mut App, tx: &mut Tx) -> bool {
     if !s.window.is_subagent_monitor() {
         return false;
+    }
+    let desired_title = crate::view::monitor_window_os_title(s);
+    if s.kernel.slots.untracked(&MONITOR_TITLE).as_str() != desired_title {
+        *s.kernel.slots.get_mut(&MONITOR_TITLE) = desired_title.clone();
+        tx.set_title(desired_title);
     }
     let filter = s.kernel.slots.untracked(&MONITOR_STATE).filter;
     let mut changed = false;
@@ -594,6 +659,16 @@ impl App {
             .into_iter().flat_map(JobTracker::running)
     }
 
+    /// Initializes the Subagent Monitor window target on `App::new_in`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_subagent_monitor_target(
+        &mut self,
+        root_session: Option<String>,
+        server: ServerKey,
+    ) {
+        open_subagent_monitor_target(self, root_session, server);
+    }
+
     /// Whether `id` is `ancestor` or a session below it.
     pub fn descends(&self, id: &str, ancestor: &str) -> bool {
         descends(self, id, ancestor)
@@ -664,7 +739,8 @@ impl Feature<App> for SubagentsFeature {
                 "Open Subagent Monitor",
                 crate::commands::order::SUBAGENT_MONITOR,
                 |s, tx| {
-                    s.open_subagent_monitor(tx);
+                    let active = s.active_session_id().map(str::to_owned);
+                    s.open_subagent_monitor(active.as_deref(), tx);
                 },
             )
             .when(|s| s.can_open_subagent_monitor()),
@@ -688,6 +764,8 @@ impl Feature<App> for SubagentsFeature {
         builder.register_slot(&SUBAGENT_FAILURES);
         builder.register_slot(&SUBAGENT_CONTEXT);
         builder.register_slot(&MONITOR_STATE);
+        builder.register_slot(&MONITOR_SERVER);
+        builder.register_slot(&MONITOR_TITLE);
         builder.register_slot(&POLL_STAMP);
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.subagents")

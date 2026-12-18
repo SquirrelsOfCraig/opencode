@@ -646,11 +646,11 @@ impl App {
 
     pub fn restore_ui(&mut self, doc: &WindowDoc, server: &str) { restore_ui(self, doc, server); self.kernel.slots.untracked(&RESTORE).note_parked_drafts_changed(); }
     pub fn tell_storage_notice(&mut self) -> bool { tell_storage_notice(self) }
-    pub fn hydrate_restore(&mut self) -> bool { let c = !self.window.is_settings() && hydrate_restore(self); if c { self.kernel.slots.untracked(&RESTORE).note_parked_drafts_changed(); } c }
+    pub fn hydrate_restore(&mut self) -> bool { let c = !self.window.is_auxiliary() && hydrate_restore(self); if c { self.kernel.slots.untracked(&RESTORE).note_parked_drafts_changed(); } c }
     pub fn resume_settings_page(&mut self) { resume_settings_page(self); }
 
     pub fn save_on_close(&mut self) {
-        if self.window.is_settings() {
+        if self.window.is_auxiliary() {
             self.before_close();
             self.after_close();
             self.storage_flush(FlushReason::Close, false);
@@ -661,7 +661,7 @@ impl App {
     }
 
     pub fn save_on_quit(&mut self) {
-        if self.window.is_settings() { self.after_quit(); return; }
+        if self.window.is_auxiliary() { self.after_quit(); return; }
         self.flush_launch_saved();
         save_on_quit(self);
     }
@@ -686,7 +686,7 @@ impl App {
         let c = self.kernel.slots.untracked(&SIDE_PERSIST);
         c.clean_tick.set(None);
         let _ = c.step_scroll_defer(ScrollDeferEvent::Flush { has_tx: false }, None);
-        if !self.window.is_settings() { persist::poll_restore_side(self, now); }
+        if !self.window.is_auxiliary() { persist::poll_restore_side(self, now); }
     }
     pub(crate) fn composer_holds(&self, key: &str) -> bool { composer_holds(self, key) }
     #[cfg(not(target_arch = "wasm32"))]

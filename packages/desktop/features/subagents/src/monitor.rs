@@ -43,6 +43,8 @@ pub enum MonitorFilter {
 /// Per-window state for the Subagent Monitor (stored in a kernel `Slot`, zero fields on `App`).
 #[derive(Clone, Debug, Default)]
 pub struct MonitorState {
+    /// Root session ID scoping this monitor window (`None` = unscoped fallback).
+    pub root_session: Option<String>,
     pub filter: MonitorFilter,
     /// Bounded list of subagent session IDs currently targeted for live transcript hydration.
     pub hydrated: Vec<String>,
@@ -50,6 +52,19 @@ pub struct MonitorState {
     pub clock_sec: Option<i64>,
     /// Live animated overlay state for `send_message` packets and `wait_agent` links.
     pub overlay: overlay::OverlayState,
+}
+
+pub(super) fn root_scope(host: &dyn SubagentsHost) -> Option<&str> {
+    host.monitor_state()
+        .and_then(|m| m.root_session.as_deref())
+        .filter(|id| !id.is_empty())
+}
+
+pub(super) fn in_scope(host: &dyn SubagentsHost, root: Option<&str>, id: &str) -> bool {
+    match root {
+        Some(root_id) => id == root_id || crate::descends(host, id, root_id),
+        None => true,
+    }
 }
 
 /// One session entry (main chat or subagent) sorted for display in the monitor grid.
@@ -76,9 +91,13 @@ pub fn select_hydration_targets(host: &dyn SubagentsHost, filter: MonitorFilter)
 
 /// Whether any session shown in the monitor is currently running (drives the 1 Hz elapsed clock).
 pub fn any_running(host: &dyn SubagentsHost) -> bool {
-    host.sessions()
-        .iter()
-        .any(|s| s.archived().is_none() && (is_active(host, &s.id) || (s.parent.is_some() && is_running(host, &s.id))))
+    let root = root_scope(host);
+    host.sessions().iter().any(|s| {
+        s.archived().is_none()
+            && in_scope(host, root, &s.id)
+            && (is_active(host, &s.id)
+                || (Some(s.id.as_str()) != root && s.parent.is_some() && is_running(host, &s.id)))
+    })
 }
 
 fn is_running(host: &dyn SubagentsHost, id: &str) -> bool {
@@ -118,9 +137,18 @@ fn is_active(host: &dyn SubagentsHost, id: &str) -> bool {
 pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFilter) -> Vec<Entry<'a>> {
     let all = host.monitor_sessions();
     let overlay = host.monitor_state().map(|m| &m.overlay);
+    let root = root_scope(host);
     let mut entries: Vec<Entry<'a>> = all
         .iter()
-        .filter(|s| s.parent.is_some() && s.archived().is_none())
+        .filter(|s| {
+            if s.archived().is_some() {
+                return false;
+            }
+            match root {
+                Some(root_id) => s.id.as_str() != root_id && crate::descends(host, &s.id, root_id),
+                None => s.parent.is_some(),
+            }
+        })
         .filter_map(|info| {
             let running = is_running(host, &info.id) || is_waiting(host, &info.id);
             let held = overlay.is_some_and(|o| o.involves(&info.id));
@@ -138,17 +166,19 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
         })
         .collect();
 
-    // Include the primary main (root) chat: any root that is running, owns a running subagent,
-    // or is held for an in-flight animation, or else the single most recently active root.
-    let mut added_main = false;
-    for info in all.iter().filter(|s| s.parent.is_none() && s.archived().is_none()) {
-        let self_running = is_active(host, &info.id);
-        let subtree_active = crate::subtree_running(host, &info.id);
-        let held = overlay.is_some_and(|o| o.involves(&info.id));
-        if self_running || subtree_active || held {
+    // Include the scoped root session (always pinned as `Main`), or when unscoped, any active
+    // root / most recently active root.
+    if let Some(root_id) = root {
+        if let Some(info) = all.iter().find(|s| s.id.as_str() == root_id && s.archived().is_none()) {
+            let self_running = is_active(host, &info.id);
+            let held = overlay.is_some_and(|o| o.involves(&info.id));
             let pin_rank = overlay.and_then(|o| o.pin_rank(&info.id));
             let started = host.run_started(&info.id, None);
-            let sort_ms = started.max(info.updated).max(info.created);
+            let sort_ms = if self_running || held {
+                started.max(info.updated).max(info.created)
+            } else {
+                info.updated.max(info.created)
+            };
             entries.push(Entry {
                 info,
                 is_main: true,
@@ -158,32 +188,53 @@ pub(super) fn collect_entries<'a>(host: &'a dyn SubagentsHost, filter: MonitorFi
                 started,
                 sort_ms,
             });
-            added_main = true;
         }
-    }
-    if !added_main
-        && let Some(info) = all
-            .iter()
-            .filter(|s| s.parent.is_none() && s.archived().is_none())
-            .max_by_key(|s| s.updated.max(s.created))
-    {
-        let held = overlay.is_some_and(|o| o.involves(&info.id));
-        let pin_rank = overlay.and_then(|o| o.pin_rank(&info.id));
-        let started = host.run_started(&info.id, None);
-        let sort_ms = if held {
-            started.max(info.updated).max(info.created)
-        } else {
-            info.updated.max(info.created)
-        };
-        entries.push(Entry {
-            info,
-            is_main: true,
-            running: false,
-            held,
-            pin_rank,
-            started,
-            sort_ms,
-        });
+    } else {
+        let mut added_main = false;
+        for info in all.iter().filter(|s| s.parent.is_none() && s.archived().is_none()) {
+            let self_running = is_active(host, &info.id);
+            let subtree_active = crate::subtree_running(host, &info.id);
+            let held = overlay.is_some_and(|o| o.involves(&info.id));
+            if self_running || subtree_active || held {
+                let pin_rank = overlay.and_then(|o| o.pin_rank(&info.id));
+                let started = host.run_started(&info.id, None);
+                let sort_ms = started.max(info.updated).max(info.created);
+                entries.push(Entry {
+                    info,
+                    is_main: true,
+                    running: self_running,
+                    held,
+                    pin_rank,
+                    started,
+                    sort_ms,
+                });
+                added_main = true;
+            }
+        }
+        if !added_main
+            && let Some(info) = all
+                .iter()
+                .filter(|s| s.parent.is_none() && s.archived().is_none())
+                .max_by_key(|s| s.updated.max(s.created))
+        {
+            let held = overlay.is_some_and(|o| o.involves(&info.id));
+            let pin_rank = overlay.and_then(|o| o.pin_rank(&info.id));
+            let started = host.run_started(&info.id, None);
+            let sort_ms = if held {
+                started.max(info.updated).max(info.created)
+            } else {
+                info.updated.max(info.created)
+            };
+            entries.push(Entry {
+                info,
+                is_main: true,
+                running: false,
+                held,
+                pin_rank,
+                started,
+                sort_ms,
+            });
+        }
     }
 
     // Main chat(s) pinned first; while flights are active, preserve locked slot order so finishing
@@ -916,10 +967,11 @@ fn format_elapsed(entry: &Entry<'_>, clock_ms: i64) -> Option<String> {
 }
 
 /// Compact footer action inside the composer activity popover to open the Subagent Monitor window.
-pub(crate) fn popover_footer<H: SubagentsHost + 'static>(host: &H, p: &Pal) -> Option<El> {
+pub(crate) fn popover_footer<H: SubagentsHost + 'static>(host: &H, p: &Pal, session_id: &str) -> Option<El> {
     if !host.can_open_subagent_monitor() {
         return None;
     }
+    let root = crate::root_session_id(host, session_id).to_owned();
     let btn = row()
         .key("activity-open-monitor")
         .role("menuitem")
@@ -938,10 +990,10 @@ pub(crate) fn popover_footer<H: SubagentsHost + 'static>(host: &H, p: &Pal) -> O
         .child(text("Monitor all").font(UI).color(p.text).single_line())
         .child(el().grow(1.0).shrink().min_w(0.0))
         .child(text("Open window").font(ELAPSED).color(p.faint).single_line())
-        .on_press(|s: &mut H, tx: &mut Tx| {
+        .on_press(move |s: &mut H, tx: &mut Tx| {
             tx.instant();
             crate::shells::set_open(s, false);
-            s.open_subagent_monitor(tx);
+            s.open_subagent_monitor(Some(&root), tx);
         });
     Some(
         col()

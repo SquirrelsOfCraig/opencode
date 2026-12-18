@@ -267,7 +267,7 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn set_activity_clock_sec(&mut self, _second: i64) {}
 
     fn can_open_subagent_monitor(&self) -> bool { false }
-    fn open_subagent_monitor(&mut self, _tx: &mut Tx) {}
+    fn open_subagent_monitor(&mut self, _session_id: Option<&str>, _tx: &mut Tx) {}
     fn monitor_ready(&self) -> bool { true }
     fn monitor_state(&self) -> Option<&MonitorState> { None }
     fn monitor_state_mut(&mut self) -> Option<&mut MonitorState> { None }
@@ -276,14 +276,33 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn open_monitored_subagent(&mut self, id: &str, tx: &mut Tx) { self.navigate_to_session(id, tx); }
 }
 
-/// `id` and its loaded parents, up to 32 steps.
+/// `id` and its loaded parents, up to 32 hops (with cycle guard).
 pub fn ancestors<'a>(host: &'a dyn SubagentsHost, id: &'a str) -> impl Iterator<Item = &'a str> {
-    std::iter::successors(Some(id), move |cur| host.session_info(cur)?.parent.as_deref()).take(33)
+    let mut seen = [""; 33];
+    let mut len = 0usize;
+    let mut next = Some(id);
+    std::iter::from_fn(move || {
+        let cur = next.take()?;
+        seen[len] = cur;
+        len += 1;
+        if len < seen.len() {
+            next = host
+                .session_info(cur)
+                .and_then(|s| s.parent.as_deref())
+                .filter(|p| !p.is_empty() && !seen[..len].contains(p));
+        }
+        Some(cur)
+    })
+}
+
+/// Walks up `parent` links from `id` (up to 32 hops, with cycle guard) to resolve its root session ID.
+pub fn root_session_id<'a>(host: &'a dyn SubagentsHost, id: &'a str) -> &'a str {
+    ancestors(host, id).last().unwrap_or(id)
 }
 
 /// Whether `id` is `ancestor` or a session below it.
 pub fn descends(host: &dyn SubagentsHost, id: &str, ancestor: &str) -> bool {
-    ancestors(host, id).take(32).any(|cur| cur == ancestor)
+    ancestors(host, id).any(|cur| cur == ancestor)
 }
 
 /// Whether `id` or anything below it is running.
@@ -653,7 +672,7 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
     let rows = session_view::scroller::scroller(format!("activity-scroll-{id}"))
         .bar(session_view::scroller::Bar::MenuScroll)
         .build::<H>(p, col().w_full().h(layout.h).scroll_edge_fade(12.0).scroll_margin(PANEL_PAD).instant_changes(), list);
-    let footer = (!layout.items.is_empty()).then(|| monitor::popover_footer(host, p)).flatten();
+    let footer = (!layout.items.is_empty()).then(|| monitor::popover_footer(host, p, id)).flatten();
     Some(build_panel_frame(host.knobs(), p, id, layout.width, layout.label, rows, footer).on_press(|_: &mut H| {}))
 }
 

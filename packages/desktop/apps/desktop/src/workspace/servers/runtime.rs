@@ -496,6 +496,18 @@ impl App {
 /// The server the window's page is on: Settings' own on its per-server pages, else a session's,
 /// a draft tab's, else Home's.
 pub fn desired(s: &App) -> ServerKey {
+    // Dedicated Subagent Monitor windows stay checked out on the monitored session's server.
+    if s.window.is_subagent_monitor()
+        && let Some(srv) = s
+            .kernel
+            .slots
+            .try_untracked(&crate::subagents::MONITOR_SERVER)
+            .and_then(|srv| srv.as_ref())
+        && (listed().iter().any(|l| l.key == *srv)
+            || (srv.is_sidecar() && !super::local_server_disabled()))
+    {
+        return srv.clone();
+    }
     // Settings' per-server pages work with Settings' own server while it's listed.
     let sp = s.kernel.slots.get(&crate::settings::SETTINGS_PAGES);
     if s.settings_open() && sp.page.per_server() && listed().iter().any(|l| l.key == sp.server.key) {

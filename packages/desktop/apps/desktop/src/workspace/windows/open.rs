@@ -166,12 +166,16 @@ impl App {
     pub(crate) fn new_in(mut w: Window) -> App {
         let seed = w.seed.take();
         let settings_target = w.settings_target.take();
+        let monitor_target = w.monitor_target.take();
         let mut app = App::new_window(w);
         if let Some(seed) = seed {
             app.plant(seed);
         }
         if let Some((page, server)) = settings_target {
             app.open_settings_window_target(page, server);
+        }
+        if let Some((root_session, server)) = monitor_target {
+            app.open_subagent_monitor_target(root_session, server);
         }
         app
     }
@@ -528,11 +532,62 @@ pub fn open_settings_window(s: &App, page: crate::settings::pages::Page, server:
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn monitor_frame() -> Option<Frame> {
+pub(super) fn monitor_frame_cascaded(open_count: usize, occupied: &[(i32, i32)]) -> Option<Frame> {
     let displays = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
-    store::load_frame(super::SUBAGENT_MONITOR_WINDOW_ID)
+    let base = store::load_frame(super::SUBAGENT_MONITOR_WINDOW_ID)
         .and_then(|f| if displays.is_empty() { Some(f) } else { super::placement::fit(f, &displays) })
-        .or_else(|| super::placement::monitor_default(&displays))
+        .or_else(|| super::placement::monitor_default(&displays))?;
+    if open_count == 0 {
+        return Some(base);
+    }
+    let (Some(bx), Some(by)) = (base.x, base.y) else {
+        return Some(base);
+    };
+    let bounds = |d: &Display| [d.position.0, d.position.1, d.size.0 as i32, d.size.1 as i32];
+    let display = displays
+        .iter()
+        .find(|d| {
+            let [dx, dy, dw, dh] = bounds(d);
+            let cx = bx + base.width as i32 / 2;
+            let cy = by + base.height as i32 / 2;
+            cx >= dx && cy >= dy && cx < dx + dw && cy < dy + dh
+        })
+        .or_else(|| displays.iter().find(|d| d.primary))
+        .or_else(|| displays.first());
+    let scale = display.map_or(1.0, |d| d.scale).max(1.0);
+    let step = (28.0 * scale).round() as i32;
+    let [dx, dy, dw, dh] = display.map(bounds).unwrap_or([bx - 200, by - 200, 4096, 4096]);
+    let max_x = dx + (dw - base.width as i32).max(0);
+    let max_y = dy + (dh - base.height as i32).max(0);
+    let mut chosen = if occupied.is_empty() {
+        let offset = step * open_count as i32;
+        ((bx + offset).clamp(dx, max_x), (by + offset).clamp(dy, max_y))
+    } else {
+        let mut pick = ((bx + step).clamp(dx, max_x), (by + step).clamp(dy, max_y));
+        for i in 0..=12 {
+            let offset = step * i;
+            let cx = (bx + offset).clamp(dx, max_x);
+            let cy = (by + offset).clamp(dy, max_y);
+            let collides = occupied
+                .iter()
+                .any(|&(ox, oy)| (ox - cx).abs() < 16 && (oy - cy).abs() < 16);
+            pick = (cx, cy);
+            if !collides {
+                break;
+            }
+        }
+        pick
+    };
+    if chosen == (bx, by) && occupied.iter().any(|&(ox, oy)| (ox - bx).abs() < 16 && (oy - by).abs() < 16) {
+        chosen = ((bx + step).clamp(dx, max_x), (by + step).clamp(dy, max_y));
+    }
+    Some(Frame {
+        x: Some(chosen.0),
+        y: Some(chosen.1),
+        maximized: false,
+        full_screen: false,
+        ..base
+    })
 }
 
 /// Opens `w` beside the open ones: at `frame` (else where the system puts a new window), and
@@ -568,6 +623,7 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
     w.placement.set(super::placement::Placement::opening(frame.as_ref()));
     w.scale = display_scale(frame.as_ref()).unwrap_or(0.0);
     let (id, life, is_settings, is_monitor, is_aux) = (w.id.clone(), w.life, w.is_settings(), w.is_subagent_monitor(), w.is_auxiliary());
+    let monitor_target = w.monitor_target.clone();
     // What this window's view read from layout when it last rested or closed: its first view
     // is given the same rects, and runs once when the layout agrees with them.
     let layout = life.saved().then(|| (store::load_layout(&id), id.clone()));
@@ -628,7 +684,11 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
                 #[cfg(not(target_arch = "wasm32"))]
                 s.workspace_panes.browser.host.set_message_waker(browser);
                 if s.window.is_settings() { tx.set_title(crate::view::settings_window_title()); }
-                else if s.window.is_subagent_monitor() { tx.set_title("Subagent Monitor \u{00b7} OpenCode"); }
+                else if s.window.is_subagent_monitor() {
+                    let title = crate::view::monitor_window_os_title(s);
+                    crate::subagents::note_monitor_os_title(s, &title);
+                    tx.set_title(title);
+                }
                 crate::launch::ready(s, tx)
             })
         })
@@ -791,5 +851,5 @@ fn window_with_boot(mut w: Window, frame: Option<Frame>, boot: BootHandoff) -> W
         spec.options.physical_size = Some((f.width, f.height));
         spec = spec.maximized(f.maximized).full_screen(f.full_screen);
     }
-    spec.on_created(move |native| register(&id, native, handle, life))
+    spec.on_created(move |native| register(&id, native, handle, life, monitor_target))
 }
