@@ -6,7 +6,7 @@ import { Effect, JsonSchema, Option, Schema } from "effect"
 import { toolExpression } from "@opencode/codemode"
 import { isRecord } from "@opencode/util/record"
 import { CodeModeTool } from "../codemode/tool.js"
-import { definition, normalizeContent } from "../tool/runtime.js"
+import { coerceNumber, definition, normalizeContent } from "../tool/runtime.js"
 
 // Repairs apply only when the input schema unambiguously supports them:
 // - Stringified root or nested object: '{"limit":"20"}' -> { limit: 20 }
@@ -146,11 +146,7 @@ function repair(value: unknown, schema: JsonSchema.JsonSchema, root: JsonSchema.
     if (value === null || node.types.has(typeof value)) return value
     return repair(value, node.candidate, root, depth + 1)
   }
-  if (node.kind === "number") {
-    if (typeof value !== "string" || value.trim() === "") return value
-    const parsed = Number(value)
-    return Number.isFinite(parsed) && (!node.integer || Number.isSafeInteger(parsed)) ? parsed : value
-  }
+  if (node.kind === "number") return coerceNumber(value, node.integer)
   if (node.kind === "boolean") return value === "true" ? true : value === "false" ? false : value
   if (node.kind === "object") return repairObject(value, node, root, depth)
   if (node.kind === "array") return repairArray(value, node, root, depth)

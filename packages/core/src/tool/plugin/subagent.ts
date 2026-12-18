@@ -15,6 +15,7 @@ import { SessionSchema } from "../../session/schema.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { Flag } from "../../flag.js"
+import { coerceNumber } from "../runtime.js"
 import { waitOffered } from "../wait-guidance.js"
 
 export const name = "subagent"
@@ -251,11 +252,19 @@ export const Plugin = {
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.sync(() => {
         if (event.tool !== name || !Predicate.isObject(event.input)) return
-        if (event.input.model !== "" && event.input.sessionID !== "" && event.input.effort !== "") return
+        const maxContextTokens = coerceNumber(event.input.maxContextTokens, true)
+        if (
+          event.input.model !== "" &&
+          event.input.sessionID !== "" &&
+          event.input.effort !== "" &&
+          maxContextTokens === event.input.maxContextTokens
+        )
+          return
         const input = { ...event.input }
         if (input.model === "") delete input.model
         if (input.sessionID === "") delete input.sessionID
         if (input.effort === "") delete input.effort
+        if (maxContextTokens !== input.maxContextTokens) input.maxContextTokens = maxContextTokens
         event.input = input
       }),
     )

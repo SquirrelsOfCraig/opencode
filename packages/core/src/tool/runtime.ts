@@ -409,6 +409,13 @@ export const effectiveName = (tool: Pick<Tool.Info, "name" | "options">) =>
 
 export const defaultCodeMode = (tool: Pick<Tool.Info, "options">) => tool.options?.codemode !== false
 
+/** Coerces a finite numeric string (e.g. from local models) to a number, leaving other values untouched. */
+export const coerceNumber = (value: unknown, integer = false): unknown => {
+  if (typeof value !== "string" || value.trim() === "") return value
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && (!integer || Number.isSafeInteger(parsed)) ? parsed : value
+}
+
 /** For `Effect.mapError`: keep a `ToolFailure` as is, wrap anything else with `message`. */
 export const toolFailure = (message: string) => (error: unknown) =>
   error instanceof ToolFailure ? error : new ToolFailure({ message, error })

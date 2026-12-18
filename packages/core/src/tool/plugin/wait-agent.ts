@@ -3,11 +3,14 @@ export * as WaitAgentTool from "./wait-agent.js"
 import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { SessionEvent } from "@opencode/schema/session-event"
+import { isRecord } from "@opencode/util/record"
 import { Deferred, Duration, Effect, Schema, Stream } from "effect"
 import { Bus } from "../../bus.js"
 import { Session } from "../../session.js"
 import { SubagentCompletion } from "../../session/subagent-completion.js"
-import { toolFailure } from "../runtime.js"
+import { coerceNumber, toolFailure } from "../runtime.js"
+
+export const name = "wait_agent"
 
 const DEFAULT_TIMEOUT_MS = 270_000
 const MAX_TIMEOUT_MS = 270_000
@@ -35,7 +38,7 @@ export const Input = Schema.Struct({
   sessionID: Session.ID.annotate({
     description: "Session ID of the agent to wait for (subagent, peer, or parent).",
   }),
-  timeoutMs: Schema.optionalKey(Schema.Number).annotate({
+  timeoutMs: Schema.optionalKey(Schema.Finite).annotate({
     description: "Maximum time to wait in milliseconds (default and max: 270000).",
   }),
 })
@@ -65,7 +68,7 @@ export const Plugin = {
     yield* ctx.tool
       .transform((editor) => {
         editor.add({
-          name: "wait_agent",
+          name,
           description:
             "Wait for another agent session to finish its current run and become idle, returning its latest response. Detects wait cycles/deadlocks immediately and fails with an error so you can resolve the dependency or coordinate via send_message.",
           input: Input,
@@ -111,10 +114,17 @@ export const Plugin = {
                         )
 
                       const current = yield* sessions.get(targetID)
-                      if (current.time.busy === undefined) {
+                      const isIdle =
+                        current.time.busy === undefined ||
+                        (current.time.idle !== undefined && current.time.idle >= current.time.busy)
+                      if (isIdle) {
                         const text = yield* lastResponse(targetID)
                         return {
-                          output: { sessionID: targetID, status: "idle" as const, output: text },
+                          output: {
+                            sessionID: targetID,
+                            status: "idle" as const,
+                            ...(text === undefined ? {} : { output: text }),
+                          },
                           content: text ?? `Agent ${targetID} is idle.`,
                         }
                       }
@@ -143,7 +153,11 @@ export const Plugin = {
 
                       const text = yield* lastResponse(targetID)
                       return {
-                        output: { sessionID: targetID, status: "idle" as const, output: text },
+                        output: {
+                          sessionID: targetID,
+                          status: "idle" as const,
+                          ...(text === undefined ? {} : { output: text }),
+                        },
                         content: text ?? `Agent ${targetID} completed.`,
                       }
                     }),
@@ -157,5 +171,14 @@ export const Plugin = {
         })
       })
       .pipe(Effect.orDie)
+
+    yield* ctx.tool.hook("execute.before", (event) =>
+      Effect.sync(() => {
+        if (event.tool !== name || !isRecord(event.input)) return
+        const timeoutMs = coerceNumber(event.input.timeoutMs)
+        if (timeoutMs === event.input.timeoutMs) return
+        event.input = { ...event.input, timeoutMs }
+      }),
+    )
   }),
 }

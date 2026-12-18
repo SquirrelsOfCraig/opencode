@@ -38,6 +38,7 @@ import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Permission } from "@opencode/core/permission"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { Tool } from "@opencode/core/tool"
+import { definition } from "@opencode/core/tool/runtime"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
@@ -954,6 +955,107 @@ describe("SubagentTool", () => {
           )
           expect(synthetic[0]?.text).toContain(childText)
           expect(yield* jobs.pendingBackground).toEqual([])
+        }),
+      ),
+    ),
+  )
+
+  it.live("accepts numeric and stringified maxContextTokens and rejects invalid values", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({ location, model: parentModel })
+          yield* withSubagent(parent.location)
+          const locations = yield* LocationServiceMap.Service
+          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+
+          const schema = definition({
+            name: SubagentTool.name,
+            description: "Subagent",
+            input: SubagentTool.Input,
+            output: SubagentTool.Output,
+            options: { codemode: false },
+            execute: () => Effect.die("unused"),
+          }).inputSchema
+          expect(schema.properties).toMatchObject({
+            maxContextTokens: {
+              type: "integer",
+              minimum: 4096,
+              description: expect.stringContaining("Optional maximum context window budget"),
+            },
+          })
+
+          for (const [id, maxContextTokens] of [
+            ["call-num-tokens", 100_000],
+            ["call-str-tokens", "100000"],
+          ] as const) {
+            const result = yield* executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id,
+                name: SubagentTool.name,
+                input: { agent: "reviewer", description: "budget", prompt: "review", maxContextTokens },
+              },
+            })
+            expect(result).toMatchObject({ status: "completed", output: { status: "running" } })
+            const child = yield* sessions.get(outputSessionID(result.metadata))
+            expect(child.metadata).toMatchObject({ maxContextTokens: 100_000 })
+          }
+
+          for (const [id, maxContextTokens] of [
+            ["call-bad-tokens", "abc"],
+            ["call-low-tokens", "100"],
+            ["call-float-tokens", "100000.5"],
+            ["call-empty-tokens", ""],
+          ] as const) {
+            const failed = yield* executeTool(registry, {
+              sessionID: parent.id,
+              ...toolIdentity,
+              call: {
+                type: "tool-call",
+                id,
+                name: SubagentTool.name,
+                input: { agent: "reviewer", description: "bad budget", prompt: "review", maxContextTokens },
+              },
+            })
+            expect(failed.status).toBe("error")
+            expect(failed.error?.type).toBe("tool.execution")
+            expect(failed.error?.message).toContain('Invalid arguments for tool "subagent"')
+            expect(failed.error?.message).toContain("maxContextTokens:")
+          }
+        }),
+      ),
+    ),
+  )
+
+  productionIt.live("accepts stringified maxContextTokens with ToolInputRepairPlugin active", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({ location, model: parentModel })
+          yield* withSubagent(parent.location)
+          const locations = yield* LocationServiceMap.Service
+          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+
+          const result = yield* executeTool(registry, {
+            sessionID: parent.id,
+            ...toolIdentity,
+            call: {
+              type: "tool-call",
+              id: "call-prod-str-tokens",
+              name: SubagentTool.name,
+              input: { agent: "reviewer", description: "budget", prompt: "review", maxContextTokens: "100000" },
+            },
+          })
+          expect(result).toMatchObject({ status: "completed", output: { status: "running" } })
+          const child = yield* sessions.get(outputSessionID(result.metadata))
+          expect(child.metadata).toMatchObject({ maxContextTokens: 100_000 })
         }),
       ),
     ),

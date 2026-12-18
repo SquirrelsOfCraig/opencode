@@ -97,7 +97,10 @@ export const Plugin = {
       rootID: Session.ID,
       depth: number,
     ): Effect.fn.Return<NodeInfo> {
-      const busy = active.has(session.id) || session.time.busy !== undefined
+      const isTimeBusy =
+        session.time.busy !== undefined &&
+        (session.time.idle === undefined || session.time.idle < session.time.busy)
+      const busy = active.has(session.id) || isTimeBusy
       const [latest] = busy
         ? yield* sessions.messages({ sessionID: session.id, limit: 1, order: "desc" }).pipe(Effect.orElseSucceed(() => []))
         : [undefined]
