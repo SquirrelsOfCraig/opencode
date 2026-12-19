@@ -127,10 +127,10 @@ fn is_running(host: &dyn SubagentsHost, id: &str) -> bool {
 }
 
 /// True when `id` has running background work (scripts, shells, media) or is paused waiting on a
-/// permission, question, retry, or `wait_agent` call even while its own LLM turn is idle.
+/// permission, question, active retry, or `wait_agent` call even while its own LLM turn is idle.
 fn is_waiting(host: &dyn SubagentsHost, id: &str) -> bool {
     if host.subagent_waiting(id)
-        || host.subagent_failed(id)
+        || is_retrying(host, id)
         || !crate::jobs::scripts(host, id).is_empty()
         || !crate::jobs::media(host, id).is_empty()
         || !crate::shells::running_for(host, id).is_empty()
@@ -149,6 +149,21 @@ fn is_waiting(host: &dyn SubagentsHost, id: &str) -> bool {
                 )
             })
         })
+    })
+}
+
+/// True when `id` carries a live failure/retry mark (`session.retry.scheduled` or
+/// `session.step.failed`) and has not terminally ended (`outcome == "failed"` or `idle >= busy`).
+fn is_retrying(host: &dyn SubagentsHost, id: &str) -> bool {
+    if !host.subagent_failed(id) {
+        return false;
+    }
+    !host.session_info(id).is_some_and(|info| {
+        info.outcome_str() == Some("failed")
+            || info
+                .idle
+                .get()
+                .is_some_and(|idle| info.busy.get().is_none_or(|busy| idle >= busy))
     })
 }
 
