@@ -303,6 +303,10 @@ impl ProjectsHost for App {
         crate::location_missing::picker_settled(self, attempt, directory, tx);
     }
 
+    fn move_session_to_new_project(&mut self, server: &ServerKey, session: &str, directory: &str, tx: &mut Tx) {
+        crate::view::location_card::move_to_new_project(self, server, session, directory, tx);
+    }
+
     fn open_session(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
         crate::servers::runtime::with_server(self, server, |s| s.open(id, tx));
     }

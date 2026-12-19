@@ -444,14 +444,18 @@ fn show(s: &mut App, info: &opencode_kit::model::SessionInfo, tx: &mut Tx) {
 
     if projectless && !child {
         let projects = crate::projects::unique_projects(s);
+        let running = s.busy(&sid);
         let mut targets = Menu::new(t!("plugin.details.move.menu")).min_width(200.0);
+        targets = targets.item(Item::new("move-new-project", t!("session.new.project.new"))
+            .icon(&ic::FOLDER_ADD_LEFT).enabled(!running));
+        if !projects.is_empty() {
+            targets = targets.separator();
+        }
         for project in &projects {
             targets = targets.item(Item::new(format!("move-to:{}", project.directory), project.name.clone())
-                .icon(&ic::FOLDER).enabled(!s.busy(&sid)));
+                .icon(&ic::FOLDER).enabled(!running));
         }
-        if !projects.is_empty() {
-            menu = menu.submenu_icon("move-project", t!("plugin.details.move.menu"), &ic::FOLDER, targets);
-        }
+        menu = menu.submenu_icon("move-project", t!("plugin.details.move.menu"), &ic::FOLDER, targets);
     }
     if worktree.is_some() || git {
         let (glyph, label) = match &worktree {
@@ -547,6 +551,7 @@ fn show(s: &mut App, info: &opencode_kit::model::SessionInfo, tx: &mut Tx) {
                 s.open_settings();
             }
         },
+        Some("move-new-project") => pick_new_project_and_move(s, &sid, tx),
         Some(id) if id.starts_with("move-") => move_session(s, &sid, &dir, project_id.as_deref(), root.as_deref(), id),
         _ => {}
     });
@@ -599,6 +604,72 @@ fn move_menu(s: &App, project: &opencode_kit::model::Project, dir: &str, info: &
         menu = menu.submenu_icon("move-existing", t!("plugin.details.workspace.existing"), &ic::OUTLINE_WORKTREE, existing);
     }
     menu
+}
+
+/// Opens the folder picker (native on local servers, remote picker otherwise) to register a
+/// project and move projectless session `sid` into it; cancelling leaves the session untouched.
+fn pick_new_project_and_move(s: &mut App, sid: &str, tx: &mut Tx) {
+    if s.busy(sid) {
+        return;
+    }
+    let server = crate::servers::runtime::active(s).clone();
+    let target = server.clone();
+    let sid = sid.to_owned();
+    let on_pick: crate::projects::remote_picker::OnPick = std::rc::Rc::new(move |h, directory, tx| {
+        h.move_session_to_new_project(&target, &sid, &directory, tx);
+    });
+    crate::projects::remote_picker::pick_settling(
+        s,
+        &server,
+        t!("command.project.open").to_owned(),
+        tx,
+        on_pick,
+        None,
+    );
+}
+
+/// Registers `raw_dir` as a project on `server` (when not already registered) and moves session
+/// `sid` into its resolved directory via [`move_session`].
+pub(crate) fn move_to_new_project(s: &mut App, server: &ServerKey, sid: &str, raw_dir: &str, tx: &mut Tx) {
+    let dir = crate::projects::clean_dir(raw_dir);
+    if dir.is_empty() {
+        return;
+    }
+    crate::servers::runtime::with_server(s, server, |s| {
+        if s.busy(sid) {
+            crate::status_toast::fail(s, t!("plugin.details.move.failed"), t!("plugin.details.move.running"));
+            return;
+        }
+        if !s.live() || s.fixture_run.stage.is_some() {
+            crate::projects::open_project_dir(s, &dir, false, tx);
+            let dest = s.project_at(&dir).map_or_else(|| dir.clone(), |p| p.directory.clone());
+            move_session(s, sid, &dir, None, None, &format!("move-to:{dest}"));
+            return;
+        }
+        let requested = dir.clone();
+        let sid = sid.to_owned();
+        s.job(move |srv| {
+            let opened = srv.open_project(&dir);
+            Box::new(move |s: &mut App, tx: &mut Tx| match opened {
+                Ok((location, projects)) => {
+                    let dest = if !location.directory.is_empty() {
+                        location.directory.clone()
+                    } else {
+                        requested.clone()
+                    };
+                    let pid = (!location.project_id.is_empty() && location.project_id != "global")
+                        .then(|| location.project_id.clone());
+                    s.apply_project_opened(&requested, location, projects, None, tx);
+                    if s.busy(&sid) {
+                        crate::status_toast::fail(s, t!("plugin.details.move.failed"), t!("plugin.details.move.running"));
+                        return;
+                    }
+                    move_session(s, &sid, &requested, pid.as_deref(), Some(&dest), &format!("move-to:{dest}"));
+                }
+                Err(e) => crate::status_toast::fail(s, t!("plugin.details.move.failed"), e),
+            }) as Apply
+        });
+    });
 }
 
 /// Moves session `sid` where `pick` says: the project's root, a new worktree made from
