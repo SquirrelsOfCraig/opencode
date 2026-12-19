@@ -14,7 +14,7 @@ use crate::activity::{event_row, events, label as activity};
 use crate::detail::Category;
 use crate::disclosure::{Disclosure, Disclosures};
 use crate::palette::Pal;
-use crate::style::{ThoughtPart, ThoughtStreamMeta, reasoning_in_row};
+use crate::style::{ReasoningTokens, ThoughtPart, ThoughtStreamMeta, reasoning_in_row};
 use crate::tools::script::ScriptOutputMeta;
 
 /// Between a script and its own file changes inside an open group: 16 (`--timeline-gap-s`).
@@ -223,41 +223,92 @@ fn calls_foot<S: TimelineHost, Id>(
     }
 }
 
-#[inline(never)]
-fn collect_multi_thought_parts<'a>(
-    steps: &'a [Step<'a>],
+/// Computes effective `(thinking, took_ms, tokens)` for a single or multi-part thought run,
+/// lazily calling `now_second_ms` only when actively streaming an unfinished part with `started > 0`.
+pub(crate) fn thought_header_stats(
+    steps: &[Step<'_>],
     live: bool,
     thinking: bool,
-) -> (bool, Option<i64>, Option<u64>, Vec<ThoughtPart<'a>>) {
+    now_second_ms: impl FnOnce() -> i64,
+) -> (bool, Option<i64>, Option<ReasoningTokens>) {
     let mut any_unfinished = false;
-    let mut sum: Option<i64> = Some(0);
-    let mut tok_sum = 0u64;
+    let mut any_unfinished_started = false;
+    let mut exact_sum = 0u64;
+    let mut est_bytes = 0usize;
     let mut prev_msg = "";
-    let mut collected = Vec::with_capacity(steps.len());
     for st in steps {
-        match st {
-            Step::Thought { msg: step_msg, body, took_ms, tokens, .. } => {
-                if took_ms.is_none() {
-                    any_unfinished = true;
+        if let Step::Thought {
+            msg,
+            body,
+            took_ms,
+            started,
+            tokens,
+            ..
+        } = st
+        {
+            if took_ms.is_none() {
+                any_unfinished = true;
+                if *started > 0 {
+                    any_unfinished_started = true;
                 }
-                sum = sum.zip(*took_ms).map(|(acc, ms)| acc + ms);
-                if *step_msg != prev_msg {
-                    prev_msg = step_msg;
-                    if let Some(t) = tokens {
-                        tok_sum = tok_sum.saturating_add(*t);
-                    }
-                }
-                collected.push(ThoughtPart {
-                    body,
-                    streaming: live && took_ms.is_none(),
-                });
             }
-            _ => {
-                sum = None;
+            if *msg != prev_msg {
+                prev_msg = msg;
+                if let Some(t) = tokens {
+                    exact_sum = exact_sum.saturating_add(*t);
+                }
+            }
+            if tokens.is_none() && !body.is_blank() {
+                est_bytes = est_bytes.saturating_add(body.len());
             }
         }
     }
-    (thinking || (live && any_unfinished), sum, (tok_sum > 0).then_some(tok_sum), collected)
+    let eff_thinking = thinking || (live && any_unfinished);
+    if !eff_thinking {
+        let took_ms: Option<i64> = steps
+            .iter()
+            .map(|st| match st {
+                Step::Thought { took_ms, .. } => *took_ms,
+                _ => None,
+            })
+            .sum();
+        let tokens = (exact_sum > 0).then_some(ReasoningTokens::Exact(exact_sum));
+        return (false, took_ms, tokens);
+    }
+    let now_ms = any_unfinished_started.then(now_second_ms);
+    let mut sum = 0i64;
+    let mut has_ms = false;
+    let mut all_thoughts = true;
+    for st in steps {
+        match st {
+            Step::Thought {
+                took_ms, started, ..
+            } => {
+                if let Some(ms) = took_ms {
+                    sum = sum.saturating_add(*ms);
+                    has_ms = true;
+                } else if *started > 0
+                    && let Some(now) = now_ms
+                {
+                    sum = sum.saturating_add((now - *started).max(0));
+                    has_ms = true;
+                }
+            }
+            _ => {
+                all_thoughts = false;
+            }
+        }
+    }
+    let live_ms = (all_thoughts && has_ms).then_some(sum);
+    let live_tokens = if est_bytes > 0 {
+        let est = (est_bytes as u64).div_ceil(4);
+        Some(ReasoningTokens::Estimated(exact_sum.saturating_add(est)))
+    } else if exact_sum > 0 {
+        Some(ReasoningTokens::Exact(exact_sum))
+    } else {
+        None
+    };
+    (true, live_ms, live_tokens)
 }
 
 /// Thoughts one after another (`ThoughtRow`, anomalyco/opencode#66349): "Thought" and how long
@@ -289,18 +340,26 @@ pub fn thoughts<S: TimelineHost>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn thoughts_in_row<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], stream_meta: &[ThoughtStreamMeta], live: bool, thinking: bool, fade: f32, sticky: f32, row_key: Option<&str>) -> El {
-    let Some(Step::Thought { msg, index, body: first_body, took_ms: first_took, tokens: first_tokens, .. }) = steps.first() else { return col() };
+    let Some(Step::Thought { msg, index, body: first_body, took_ms: first_took, .. }) = steps.first() else { return col() };
+    let (thinking, took_ms, tokens) =
+        thought_header_stats(steps, live, thinking, || s.now_second_ms());
     let (single_part, many_parts);
-    let (thinking, took, total_tokens, parts): (bool, Option<i64>, Option<u64>, &[ThoughtPart]) = if steps.len() == 1 {
+    let parts: &[ThoughtPart] = if steps.len() == 1 {
         single_part = [ThoughtPart { body: first_body, streaming: live && first_took.is_none() }];
-        (thinking || (live && first_took.is_none()), *first_took, *first_tokens, &single_part)
+        &single_part
     } else {
-        let (t, sum, tok, collected) = collect_multi_thought_parts(steps, live, thinking);
-        many_parts = collected;
-        (t, sum, tok, &many_parts)
+        many_parts = steps
+            .iter()
+            .filter_map(|st| match st {
+                Step::Thought { body, took_ms, .. } => Some(ThoughtPart {
+                    body,
+                    streaming: live && took_ms.is_none(),
+                }),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        &many_parts
     };
-    let took_ms = took.filter(|_| !thinking);
-    let tokens = total_tokens.filter(|_| !thinking);
     with_key(format_args!("r-{msg}-{index}"), |key| {
         let open = crate::disclosure::is_open(s, key, s.timeline_detail().expanded(Category::Thinking));
         reasoning_in_row::<S>(s, p, key, row_key, parts, stream_meta, took_ms, tokens, thinking, open, fade, sticky).key(key)

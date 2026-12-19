@@ -34,6 +34,13 @@ const THOUGHT_RUN_GAP: f32 = 12.0;
 /// Empty vertical overhang on each side of a 16 pt line inside a 28 pt disclosure trigger.
 pub(crate) const TRIGGER_INSET: f32 = 6.0;
 
+/// Exact server-reported reasoning token count or live byte-length estimate (`bytes.div_ceil(4)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReasoningTokens {
+    Exact(u64),
+    Estimated(u64),
+}
+
 /// One thought of a row of thoughts ([`reasoning`]): its words, and whether the model is still
 /// writing it.
 pub struct ThoughtPart<'a> {
@@ -200,7 +207,7 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(
     parts: &[ThoughtPart],
     stream_meta: &[ThoughtStreamMeta],
     took_ms: Option<i64>,
-    tokens: Option<u64>,
+    tokens: Option<ReasoningTokens>,
     thinking: bool,
     open: bool,
     fade: f32,
@@ -231,12 +238,16 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(
     let heading_el = meta.heading_drum.map(|(secondary, sec_label)| {
         outline::reasoning_heading_drum(p, key, secondary, sec_label, meta.has_details, quiet)
     });
+    let live_meta_el = meta
+        .live_meta
+        .map(|(text, after_heading)| outline::reasoning_live_meta(p, text, after_heading));
     let trigger = outline::reasoning_trigger_base(
         meta.label,
         streaming,
         quiet,
         title,
         heading_el,
+        live_meta_el,
         meta.tooltip,
     );
     let hold = format!("{key}/head");

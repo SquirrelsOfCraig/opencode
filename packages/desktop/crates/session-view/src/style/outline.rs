@@ -7,8 +7,8 @@ use rune::{El, col, el, row, text};
 use rune_kit::Markdown;
 
 use super::{
-    CODE_LINK, CodeLinks, HOVER_FADE, TRIGGER_INSET, ThoughtPart, UI, arrow, content_w, hover_none,
-    markdown_style, mix_table_fmt_epoch,
+    CODE_LINK, CodeLinks, HOVER_FADE, ReasoningTokens, TRIGGER_INSET, ThoughtPart, UI, arrow,
+    content_w, hover_none, markdown_style, mix_table_fmt_epoch,
     reasoning::{THOUGHT, thought_font, thought_height_hint_streaming},
     thought_height_hint,
 };
@@ -20,6 +20,7 @@ pub(super) struct ReasoningHeaderMeta {
     pub(super) label: String,
     pub(super) word: &'static str,
     pub(super) heading_drum: Option<(String, String)>,
+    pub(super) live_meta: Option<(String, bool)>,
     pub(super) tooltip: Option<String>,
     pub(super) hint: f32,
 }
@@ -28,7 +29,7 @@ pub(super) struct ReasoningHeaderMeta {
 pub(super) fn reasoning_header_meta(
     parts: &[ThoughtPart<'_>],
     took_ms: Option<i64>,
-    tokens: Option<u64>,
+    tokens: Option<ReasoningTokens>,
     streaming: bool,
     open: bool,
 ) -> ReasoningHeaderMeta {
@@ -39,17 +40,36 @@ pub(super) fn reasoning_header_meta(
     let raw_heading = parts.iter().rev().find_map(|part| part.body.heading());
     let heading = (!open).then_some(raw_heading.as_deref()).flatten();
     let settled_ms = (!streaming).then_some(took_ms).flatten().map(|ms| ms.max(0));
-    let duration = settled_ms.map(|ms| {
-        if ms < 1000 {
-            format!("{ms}ms")
-        } else {
-            let rounded_secs = (ms as f64 / 1000.0).round() as i64;
-            crate::turns::elapsed(rounded_secs * 1000)
-        }
+    let duration = if streaming {
+        took_ms.filter(|&ms| ms >= 1000).map(crate::turns::elapsed)
+    } else {
+        settled_ms.map(|ms| {
+            if ms < 1000 {
+                format!("{ms}ms")
+            } else {
+                let rounded_secs = (ms as f64 / 1000.0).round() as i64;
+                crate::turns::elapsed(rounded_secs * 1000)
+            }
+        })
+    };
+    let exact_tok_count = (!streaming).then_some(tokens).flatten().and_then(|t| match t {
+        ReasoningTokens::Exact(n) if n > 0 => Some(n),
+        _ => None,
     });
-    let tok_count = (!streaming).then_some(tokens).flatten().filter(|&n| n > 0);
-    let tok_label = tok_count.map(|n| format!("{} tok", crate::compaction::compact(n)));
-    let tps_label = settled_ms.filter(|&ms| ms > 0).zip(tok_count).map(|(ms, n)| {
+    let tok_label = if streaming {
+        match tokens {
+            Some(ReasoningTokens::Exact(n)) if n > 0 => {
+                Some(format!("{} tok", crate::compaction::compact(n)))
+            }
+            Some(ReasoningTokens::Estimated(n)) if n > 0 => {
+                Some(format!("~{} tok", crate::compaction::compact(n)))
+            }
+            _ => None,
+        }
+    } else {
+        exact_tok_count.map(|n| format!("{} tok", crate::compaction::compact(n)))
+    };
+    let tps_label = settled_ms.filter(|&ms| ms > 0).zip(exact_tok_count).map(|(ms, n)| {
         let tps = (n as f64) / (ms as f64 / 1000.0);
         if tps >= 100.0 { format!("{tps:.0} tok/s") } else { format!("{tps:.1} tok/s") }
     });
@@ -61,26 +81,46 @@ pub(super) fn reasoning_header_meta(
         (None, None, _) => None,
     };
     let label = match (streaming, heading, meta.as_deref()) {
-        (true, Some(head), _) => format!("{thinking_word} {head}"),
-        (true, None, _) => thinking_word.to_string(),
+        (true, Some(head), Some(m)) => format!("{thinking_word} {head} \u{00b7} {m}"),
+        (true, Some(head), None) => format!("{thinking_word} {head}"),
+        (true, None, Some(m)) => format!("{thinking_word} {m}"),
+        (true, None, None) => thinking_word.to_string(),
         (false, Some(head), Some(m)) => format!("{thought_word} {head} \u{00b7} {m}"),
         (false, Some(head), None) => format!("{thought_word} {head}"),
         (false, None, Some(m)) => format!("{thought_word} {m}"),
         (false, None, None) => thought_word.to_string(),
     };
-    let heading_drum = (raw_heading.is_some() || meta.is_some()).then(|| {
-        let secondary = match (open, raw_heading.as_deref(), meta.as_deref()) {
-            (false, Some(head), Some(m)) => format!("{head}\t\u{00b7} {m}"),
-            (false, Some(head), None) => head.to_owned(),
-            (false, None, Some(m)) => format!("\t{m}"),
-            (true, _, Some(m)) => format!("\t{m}"),
-            _ => String::new(),
-        };
-        let sec_label = secondary.trim_start_matches('\t').replace('\t', " ");
-        (secondary, sec_label)
-    });
+    // Keep live streaming duration/tokens outside the vertical drum so rapid deltas update in
+    // place with tabular numerals instead of triggering a reel roll on every token chunk.
+    let heading_drum = if streaming {
+        raw_heading.is_some().then(|| {
+            let head = heading.unwrap_or_default().to_owned();
+            (head.clone(), head)
+        })
+    } else {
+        (raw_heading.is_some() || meta.is_some()).then(|| {
+            let secondary = match (open, raw_heading.as_deref(), meta.as_deref()) {
+                (false, Some(head), Some(m)) => format!("{head}\t\u{00b7} {m}"),
+                (false, Some(head), None) => head.to_owned(),
+                (false, None, Some(m)) => format!("\t{m}"),
+                (true, _, Some(m)) => format!("\t{m}"),
+                _ => String::new(),
+            };
+            let sec_label = secondary.trim_start_matches('\t').replace('\t', " ");
+            (secondary, sec_label)
+        })
+    };
+    let word = if streaming {
+        thinking_word
+    } else {
+        thought_word
+    };
+    let live_meta = streaming
+        .then_some(meta.as_ref())
+        .flatten()
+        .map(|m| (m.clone(), heading.is_some()));
     let tooltip = (!open)
-        .then(|| meta.as_ref().map(|m| format!("{thought_word} \u{00b7} {m}")))
+        .then(|| meta.as_ref().map(|m| format!("{word} \u{00b7} {m}")))
         .flatten();
     let hint = if !open {
         0.0
@@ -92,12 +132,9 @@ pub(super) fn reasoning_header_meta(
     ReasoningHeaderMeta {
         has_details,
         label,
-        word: if streaming {
-            thinking_word
-        } else {
-            thought_word
-        },
+        word,
         heading_drum,
+        live_meta,
         tooltip,
         hint,
     }
@@ -169,12 +206,29 @@ pub(super) fn reasoning_heading_drum(
 }
 
 #[inline(never)]
+pub(super) fn reasoning_live_meta(p: &Pal, meta: String, after_heading: bool) -> El {
+    let tnum = UI.features("'tnum' 1");
+    let (label, color) = if after_heading {
+        (format!("\u{00b7} {meta}"), p.faint)
+    } else {
+        (meta, p.muted)
+    };
+    row()
+        .key("live-meta")
+        .h(UI.line_px())
+        .ml(6.0)
+        .center_y()
+        .child(text(label).key("text").font(tnum).color(color))
+}
+
+#[inline(never)]
 pub(super) fn reasoning_trigger_base(
     label: String,
     streaming: bool,
     quiet: bool,
     title: El,
     heading_el: Option<El>,
+    live_meta_el: Option<El>,
     tooltip: Option<String>,
 ) -> El {
     let mut trigger = row()
@@ -193,7 +247,10 @@ pub(super) fn reasoning_trigger_base(
             .animated_changes()
             .motion(opencode_ui::roll::SLIDE);
     }
-    trigger = trigger.child(title.key("thought")).children(heading_el);
+    trigger = trigger
+        .child(title.key("thought"))
+        .children(heading_el)
+        .children(live_meta_el);
     if let Some(tip) = tooltip {
         trigger = trigger.help(tip).help_above().help_anchor("thought");
     }

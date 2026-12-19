@@ -311,6 +311,7 @@ pub(super) struct ThoughtRowHooks<'a> {
     pub(super) hold_math: &'a dyn Fn(),
     pub(super) copied: &'a dyn Fn() -> u64,
     pub(super) diagram_open_id: &'a dyn Fn() -> Option<u64>,
+    pub(super) now_second_ms: &'a dyn Fn() -> i64,
     pub(super) store: &'a dyn Fn(CacheWrite, u64, usize, bool),
     pub(super) build: &'a dyn Fn(&[Step<'_>], &[ThoughtStreamMeta]) -> El,
 }
@@ -349,11 +350,18 @@ pub(super) fn memo_thought_row(
         let o = disc_open(expanded, &rkey, default_open);
         (o, !o && disc_shutting(expanded, &rkey))
     };
+    let (eff_thinking, took_ms, tok_state) =
+        turns::thought_header_stats(&steps, live, live && thinking, hooks.now_second_ms);
     let (mut has_math, mut has_mermaid) = (false, false);
     let mut stream_meta = Vec::new();
     let content_hash = if open || shutting {
         let mut h = DefaultHasher::new();
-        1u8.hash(&mut h);
+        let live_sec = eff_thinking
+            .then_some(took_ms)
+            .flatten()
+            .filter(|&ms| ms >= 1000)
+            .map(|ms| ms / 1000);
+        (1u8, eff_thinking, live_sec, tok_state).hash(&mut h);
         for (i, (st, loc)) in steps.iter().zip(group.iter()).enumerate() {
             if let Step::Thought {
                 msg,
@@ -405,7 +413,7 @@ pub(super) fn memo_thought_row(
         }
         h.finish()
     } else {
-        hash::closed_thought_hash(&steps, msg, index, live, thinking)
+        hash::closed_thought_hash(&steps, msg, index, eff_thinking, took_ms, tok_state)
     };
     let copied = (open || shutting).then(|| (hooks.copied)());
     let ver_hash = hash::hash_thought_ver(hash::ThoughtVerInputs {

@@ -125,32 +125,14 @@ pub(super) fn closed_thought_hash(
     steps: &[Step<'_>],
     msg: &str,
     index: usize,
-    live: bool,
-    thinking: bool,
+    eff_thinking: bool,
+    took_ms: Option<i64>,
+    tokens: Option<crate::style::ReasoningTokens>,
 ) -> u64 {
-    let eff_thinking = live
-        && (thinking
-            || steps
-                .iter()
-                .any(|st| matches!(st, Step::Thought { took_ms: None, .. })));
-    let took: Option<i64> = steps
-        .iter()
-        .map(|st| match st {
-            Step::Thought { took_ms, .. } => *took_ms,
-            _ => None,
-        })
-        .sum();
-    let took_ms = took.filter(|_| !eff_thinking);
-    let total_tokens: u64 = {
-        let mut acc = 0u64;
-        let mut prev = "";
-        for st in steps {
-            if let Step::Thought { msg: m, tokens: Some(tok), .. } = st && *m != prev {
-                prev = m;
-                acc = acc.saturating_add(*tok);
-            }
-        }
-        acc
+    let time_key = if eff_thinking {
+        took_ms.filter(|&ms| ms >= 1000).map(|ms| ms / 1000)
+    } else {
+        took_ms
     };
     let has_details = steps
         .iter()
@@ -165,8 +147,8 @@ pub(super) fn closed_thought_hash(
         msg,
         index,
         eff_thinking,
-        took_ms,
-        (!eff_thinking).then_some(total_tokens),
+        time_key,
+        tokens,
         has_details,
         raw_heading,
     )

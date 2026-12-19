@@ -24,7 +24,7 @@ mod view;
 pub(crate) mod plan;
 
 pub use blocks::{block_row, calls, calls_row, events as events_row, file_run_head_is_card, subagent as subagent_row, thought_row, thoughts};
-pub(crate) use blocks::thought_row_with_stream;
+pub(crate) use blocks::{thought_header_stats, thought_row_with_stream};
 pub use codemode::{output_after_from_script, script_output_for_blocks, script_output_for_steps, script_placement_locs};
 pub use heights::press_group;
 pub(crate) use label_settle::{group_settling, has_due_settle, next_settle_due, note_live_slice, settle_due};

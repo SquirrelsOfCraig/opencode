@@ -381,6 +381,7 @@ impl RowSpec {
                     hold_math: &|| hold_math_if(s, true),
                     copied: &|| crate::copied::stamp(s),
                     diagram_open_id: &|| s.diagrams().open_id(),
+                    now_second_ms: &|| s.now_second_ms(),
                     store: &|w, ver_hash, dep_end, has_math| {
                         stamp_cache::store(
                             s,
